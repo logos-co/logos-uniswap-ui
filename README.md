@@ -16,6 +16,15 @@ sheet: **Fee** (the tiers, the network fee and the sender's figures, the overrid
 transactions it took. **Settings**: slippage and deadline, and the two hand-offs to the apps
 that manage accounts and token lists.
 
+## Backend
+
+The backend runs as the core module `uniswap_ui_backend` (`"backend": "module"`), not in
+ui-host. It keeps nothing on disk: slippage, deadline and the network choice live for the
+session. Its one dependency, `uniswap_backend`, publishes its flake's `packages` only, no
+`config`, so the builder cannot find the modules under it; the flake hands them to Basecamp
+itself (`--dep-package`) as this lock pins them, for `nix run`, `.#ui-dev` and
+`.#ui-tests`, until `logos-uniswap-backend` publishes its `config`.
+
 ## What this module cannot do
 
 It holds no secret and **sends nothing**. It asks `uniswap_backend`, which quotes through
@@ -84,17 +93,20 @@ every change to the form.
 
 The sender stamps every row with the `origin` the runtime attested — `uniswap_backend`, the
 module that asks it — and the backend tags every call with `meta.app = "uniswap_ui"` and
-`meta.via`, the module that asked the backend. The Signer's purpose line names both: "Swap …
-on Uniswap, via uniswap_ui [asked by uniswap_backend]". Activity is built from the tag — it
-is how this app finds its rows in a history it shares with the wallet — and the swap's own
-screen shows who asked: "uniswap_ui, through uniswap_backend". The wallet's Activity shows
-the same rows as calls, titled with the labels the backend gave them.
+`meta.via`, the module that asked the backend: this app's backend module,
+`uniswap_ui_backend`. The Signer's purpose line names both: "Swap … on Uniswap, via
+uniswap_ui_backend [asked by uniswap_backend]". Activity is built from the tag — it is how
+this app finds its rows in a history it shares with the wallet — and the swap's own screen
+shows who asked: "uniswap_ui_backend, through uniswap_backend" (a swap made while the
+backend ran in ui-host reads "uniswap_ui, through uniswap_backend"). The wallet's Activity
+shows the same rows as calls, titled with the labels the backend gave them.
 
 ## Testing
 
 ```bash
-doctests/run_tables.sh          # test_apply.cpp, then the two view probes
+doctests/run_tables.sh          # test_apply.cpp, then the three view probes
 python3 doctests/assert_ui.py   # the claims a source file can answer for
+nix run .#ui-tests              # tests/*.mjs in Basecamp
 ```
 
 `doctests/test_apply.cpp` runs every guard that decides whether a reply reaches the screen,
@@ -103,6 +115,9 @@ sender's request, the purpose, the grouping of history) are the backend's, teste
 `doctests/probe_swap.qml` and `probe_intents.qml` stand the view up under an offscreen Qt with
 a fabricated backend and assert what it **says**: every state of the swap button, the quote rows, the review, the
 signer hand-off and each of its answers.
+
+`nix run .#ui-tests` runs `tests/*.mjs` in Basecamp: the backend as a core module
+(`backend-module.mjs`).
 
 `doctests/uniswap-ui-e2e.test.yaml` builds the plugin, the backend and the reusable modules
 under it, stands it up in Basecamp's standalone mode (`--module`), and drives the three sections over the QML
