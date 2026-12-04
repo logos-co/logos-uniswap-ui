@@ -35,6 +35,12 @@ Item {
         }
         return null
     }
+    // Whether an item sits somewhere inside another.
+    function within(item, ancestor) {
+        for (var p = item; p; p = p.parent)
+            if (p === ancestor) return true
+        return false
+    }
     function node(name) {
         return find(view.item, name) || ({ text: "<missing>", visible: "<missing>", enabled: "<missing>", value: "<missing>" })
     }
@@ -668,7 +674,7 @@ Item {
                   || probe.node("swapForm").parent.parent === scroll.contentItem, true)
             check("with the quote and the fee line, the bar ends at the page's foot", Math.round(bar.mapToItem(page, 0, bar.height).y), Math.round(page.height))
             check("...with Review swap inside the page", probe.node("swapButton").mapToItem(page, 0, probe.node("swapButton").height).y <= page.height, true)
-            check("...and the reason in the bar beside it", probe.node("swapReason").parent.parent === bar, true)
+            check("...and the reason in the bar beside it", probe.within(probe.node("swapReason"), bar), true)
             check("the form scrolls in the space above the bar", Math.round(scroll.height + bar.height), Math.round(page.height))
 
             console.log("")
