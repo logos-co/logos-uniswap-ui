@@ -2,6 +2,7 @@ import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 import Logos.Controls
+import Logos.Layouts
 import Logos.Icons
 import Logos.Theme
 import "kit" as Kit
@@ -82,16 +83,24 @@ Item {
         && backend.lastSwapOutcomeJson !== ""
         && backend.lastSwapOutcomeJson !== root.dismissedOutcome
 
-    // Ask whoever provides a capability to take over. The provider declares these hand-offs,
-    // so the user stays there and this callback only ever runs to report that nobody went.
+    // Ask whoever provides a capability to take over, through the backend and intents_module.
+    // The provider declares these hand-offs, so the user stays there and the answer only ever
+    // matters to say that nobody went.
+    property var handoffUnavailable: ({})
     function askFor(intent, whenUnavailable) {
         root.intentNote = ""
-        logos.request(intent, ({}), function (res) {
-            if (res.ok || res.error === "cancelled") return
-            root.intentNote = res.error === "unavailable"
-                ? whenUnavailable
-                : "That request did not go through (" + res.error + ")."
-        })
+        var words = root.handoffUnavailable; words[intent] = whenUnavailable; root.handoffUnavailable = words
+        if (intent === "evm.accounts.manage") root.backend.askManageAccounts()
+        else if (intent === "evm.token_lists.configure") root.backend.askConfigureTokenLists()
+    }
+    readonly property var handoff: ready ? j(backend.handoffJson, "{}") : ({})
+    onHandoffChanged: {
+        var h = root.handoff
+        if (h.state === "asking") root.intentNote = ""
+        if (h.state !== "error" || h.error === "cancelled") return
+        root.intentNote = h.error === "unavailable"
+            ? (root.handoffUnavailable[h.intent] || "No app on this device can do that.")
+            : "That request did not go through (" + h.error + ")."
     }
 
     // The wallets still locked: their accounts show once the person unlocks them.
@@ -103,40 +112,32 @@ Item {
     property string unlockNote: ""
     function unlockWallets(seeds) {
         root.unlockNote = ""
-        logos.request("wallets.unlock", ({ seeds: seeds }), function (res) {
-            if (res.ok) { root.backend.refresh(); return }
-            if (res.error === "cancelled") return
-            root.unlockNote = res.error === "unavailable"
-                ? "No app on this device unlocks wallets."
-                : "The wallet was not unlocked. Try again."
-        })
+        root.backend.askUnlockWallets(JSON.stringify({ seeds: seeds }))
+    }
+    // The backend reads again once they are unlocked.
+    readonly property var unlockAsk: ready ? j(backend.unlockJson, "{}") : ({})
+    onUnlockAskChanged: {
+        var u = root.unlockAsk
+        if (u.state === "asking") root.unlockNote = ""
+        if (u.state !== "error" || u.error === "cancelled") return
+        root.unlockNote = u.error === "unavailable"
+            ? "No app on this device unlocks wallets."
+            : "The wallet was not unlocked. Try again."
     }
 
-    // Codes that mean the intent path is CLOSED and no human is looking at the record; the
-    // wallet's rule, verbatim, for the reasons written beside it there. `unavailable` is NOT
-    // on the list: the signer may be openable by hand, and withdrawing there would delete the
-    // record the user was just told to go and approve. Nor is `cancelled`, which is not final:
-    // Back and a newer request leave the record approvable, and a Reject settles by status.
-    function intentPathIsClosed(error) {
-        return error === "bad_request" || error === "not_declared" || error === "timeout"
-    }
-
-    // Point a signer at the swap now waiting on a human. The result is ADVISORY: the sender's
-    // status is what settles the swap.
-    function askToApprove() {
-        var handle = root.ready ? root.backend.pendingApprovalHandle : ""
-        if (handle === "") return
-        root.approvalNote = ""
-        logos.request("evm.signing.approve", ({ handle: handle }), function (res) {
-            // An answer about a swap that is no longer the pending one moves nothing.
-            if (!root.ready || root.backend.pendingApprovalHandle !== handle) return
-            if (res.ok || res.error === "cancelled") return
-            root.approvalNote = res.error === "unavailable"
-                ? "Approve this swap in the Signer app to send it."
-                : "Could not reach a signer (" + res.error + ")."
-            if (root.intentPathIsClosed(res.error))
-                root.backend.cancelSwap()
-        })
+    // The backend points a signer at the swap waiting on a human as its handle arrives, and
+    // withdraws the swap when the intent path is closed. The answer is ADVISORY: the sender's
+    // status is what settles the swap. An answer about a swap that is no longer the pending
+    // one says nothing here.
+    readonly property var approvalAsk: ready ? j(backend.approvalAskJson, "{}") : ({})
+    onApprovalAskChanged: {
+        var a = root.approvalAsk
+        if (!root.ready || a.handle === undefined || a.handle !== root.backend.pendingApprovalHandle) return
+        if (a.state === "asking") root.approvalNote = ""
+        if (a.state !== "error" || a.error === "cancelled") return
+        root.approvalNote = a.error === "unavailable"
+            ? "Approve this swap in the Signer app to send it."
+            : "Could not reach a signer (" + a.error + ")."
     }
 
     Connections {
@@ -157,7 +158,7 @@ Item {
             }
         }
         function onPendingApprovalHandleChanged() {
-            if (root.backend.pendingApprovalHandle !== "") root.askToApprove()
+            if (root.backend.pendingApprovalHandle !== "") root.approvalNote = ""
         }
         function onLastSwapOutcomeJsonChanged() {
             if (root.backend.lastSwapOutcomeJson === "") root.dismissedOutcome = ""
@@ -299,8 +300,8 @@ Item {
     // A pencil beside a summary: a 32px ghost button in secondary grey, full text on hover.
     component EditIcon: LogosIconButton {
         property string tip: ""
-        size: 32
-        iconSize: 16
+        size: Theme.size.controlSmall
+        iconSize: Theme.size.iconSmall
         flat: true
         iconSource: root.iconEdit
         iconColor: isActive ? Theme.palette.text : Theme.palette.textSecondary
@@ -567,7 +568,7 @@ Item {
         var frac = (parts[1] || "")
         if (frac.length > d) return ""
         while (frac.length < d) frac += "0"
-        return ((parts[0] || "") + frac).replace(/^0+(?=[0-9])/, "")
+        return String((parts[0] || "") + frac).replace(/^0+(?=[0-9])/, "")
     }
     function fromBase(base, decimals) {
         var s = String(base || "")
@@ -707,25 +708,36 @@ Item {
         property color valueColor: Theme.palette.text
         Layout.fillWidth: true
         spacing: Theme.spacing.medium
+        // A column of labels on a wide card; on a phone it gives the value its room.
         LogosText {
             text: row.label
             color: Theme.palette.textSecondary
             font.pixelSize: Theme.typography.secondaryText
             Layout.preferredWidth: 132
+            Layout.maximumWidth: 132
+            Layout.fillWidth: true
+            // Level with a value's first line; centred on a copy button's.
+            Layout.alignment: row.copyValue.length > 0 ? Qt.AlignVCenter : Qt.AlignTop
+            wrapMode: Text.WordWrap
         }
-        Item { Layout.fillWidth: true }
+        // The room left, right-aligned, and wrapped there: a value cut at the card's edge is a
+        // figure nobody can read.
         LogosText {
             visible: row.copyValue.length === 0
+            Layout.fillWidth: true
             textFormat: Text.PlainText
             text: row.value
             color: row.valueColor
             font.family: row.mono ? Theme.typography.mono : Theme.typography.publicSans
             horizontalAlignment: Text.AlignRight
-            elide: Text.ElideRight
+            wrapMode: Text.Wrap
         }
         RowLayout {
             visible: row.copyValue.length > 0
+            Layout.fillWidth: true
             spacing: Theme.spacing.small
+            Item { Layout.fillWidth: true }
+            // Already short (a short hash, an address, a figure): kept whole, at the end of the row.
             LogosSelectableText {
                 text: row.value
                 font.family: row.mono ? Theme.typography.mono : Theme.typography.publicSans
@@ -855,10 +867,10 @@ Item {
         function weiOf(g) {
             var s = Fees.text(g)
             var m = /^([0-9]*)(?:\.([0-9]{0,9}))?$/.exec(s)
-            if (!m || (m[1] + (m[2] || "")).length === 0) return ""
+            if (!m || String(m[1] + (m[2] || "")).length === 0) return ""
             var frac = m[2] || ""
             while (frac.length < 9) frac += "0"
-            var w = (m[1] + frac).replace(/^0+/, "")
+            var w = String(m[1] + frac).replace(/^0+/, "")
             return w.length ? w : "0"
         }
         readonly property string feeWei: weiOf(maxFee.text)
@@ -942,7 +954,7 @@ Item {
             if (!Fees.text(maxFee.text).length) maxFee.text = Fees.gwei(seen.maxFeePerGas)
             if (!Fees.text(priorityFee.text).length) priorityFee.text = Fees.gwei(seen.maxPriorityFeePerGas)
             for (var i = 0; i < gasFields.count; ++i)
-                if (!Fees.text(gasFields.itemAt(i).text).length) {
+                if (!Fees.text(gasTexts[i]).length) {
                     gasFields.itemAt(i).text = limits[i] || ""
                     setGas(i, limits[i] || "")
                 }
@@ -956,7 +968,7 @@ Item {
             if (!limits.length) return
             quiet = true
             for (var i = 0; i < gasFields.count; ++i)
-                if (gasTyped[i] !== true && limits[i] !== undefined && gasFields.itemAt(i).text !== String(limits[i])) {
+                if (gasTyped[i] !== true && limits[i] !== undefined && (gasTexts[i] === undefined ? "" : String(gasTexts[i])) !== String(limits[i])) {
                     gasFields.itemAt(i).text = String(limits[i])
                     setGas(i, String(limits[i]))
                 }
@@ -1130,10 +1142,14 @@ Item {
             text: "Max slippage"
             font.weight: Theme.typography.weightMedium
         }
-        RowLayout {
+        // One line where it fits; on a phone the figure goes under the two choices.
+        Flow {
+            Layout.fillWidth: true
             spacing: Theme.spacing.medium
             FrameRadio {
                 objectName: prefs.nm("slippageAuto")
+                // As tall as the field, so a line of the three reads as one.
+                height: slippageGroup.height
                 text: "Auto (0.5%)"
                 checkable: false
                 checked: !prefs.customOn
@@ -1146,43 +1162,48 @@ Item {
             }
             FrameRadio {
                 objectName: prefs.nm("slippageCustom")
+                height: slippageGroup.height
                 text: "Custom"
                 checkable: false
                 checked: prefs.customOn
                 onClicked: prefs.pickCustom()
             }
-            LogosTextField {
-                id: slippageField
-                objectName: prefs.nm("slippageField")
-                Layout.preferredWidth: 96
-                placeholderText: "%"
-                text: root.settings.autoSlippage === true ? "" : (root.slippageBps / 100).toString()
-                // Applied when the field is left, not on every keystroke: "1." is not a slippage
-                // yet. LogosTextField wraps a TextInput and exposes it, so the signal is the inner
-                // item's. Left empty under Custom, it goes back to Auto.
-                function apply() {
-                    if (!text.trim().length) {
-                        var back = prefs.customOn
+            Row {
+                id: slippageGroup
+                spacing: Theme.spacing.small
+                LogosTextField {
+                    id: slippageField
+                    objectName: prefs.nm("slippageField")
+                    width: 96
+                    placeholderText: "%"
+                    text: root.settings.autoSlippage === true ? "" : (root.slippageBps / 100).toString()
+                    // Applied when the field is left, not on every keystroke: "1." is not a slippage
+                    // yet. LogosTextField wraps a TextInput and exposes it, so the signal is the inner
+                    // item's. Left empty under Custom, it goes back to Auto.
+                    function apply() {
+                        if (!text.trim().length) {
+                            var back = prefs.customOn
+                            prefs.customPicked = false
+                            if (back && root.ready)
+                                root.backend.setSettings(JSON.stringify({ autoSlippage: true, slippageBps: 50 }))
+                            return
+                        }
                         prefs.customPicked = false
-                        if (back && root.ready)
-                            root.backend.setSettings(JSON.stringify({ autoSlippage: true, slippageBps: 50 }))
-                        return
+                        var pct = parseFloat(text)
+                        if (isNaN(pct) || !root.ready) return
+                        if (root.settings.autoSlippage !== true && Math.round(pct * 100) === root.slippageBps) return
+                        root.backend.setSettings(JSON.stringify({ autoSlippage: false,
+                                                                  slippageBps: Math.round(pct * 100) }))
                     }
-                    prefs.customPicked = false
-                    var pct = parseFloat(text)
-                    if (isNaN(pct) || !root.ready) return
-                    if (root.settings.autoSlippage !== true && Math.round(pct * 100) === root.slippageBps) return
-                    root.backend.setSettings(JSON.stringify({ autoSlippage: false,
-                                                              slippageBps: Math.round(pct * 100) }))
+                    Connections {
+                        target: slippageField.textInput
+                        function onEditingFinished() { slippageField.apply() }
+                        // Typing a figure is choosing Custom.
+                        function onTextEdited() { if (slippageField.text.trim().length) prefs.customPicked = true }
+                    }
                 }
-                Connections {
-                    target: slippageField.textInput
-                    function onEditingFinished() { slippageField.apply() }
-                    // Typing a figure is choosing Custom.
-                    function onTextEdited() { if (slippageField.text.trim().length) prefs.customPicked = true }
-                }
+                LogosText { anchors.verticalCenter: parent.verticalCenter; text: "%"; color: Theme.palette.textSecondary }
             }
-            LogosText { text: "%"; color: Theme.palette.textSecondary }
         }
         LogosText {
             objectName: prefs.nm("slippageEmptyHint")
@@ -1293,7 +1314,7 @@ Item {
                     // The triangle's own box is square and centred on it (assets/), so it sits
                     // on the same line as the ticker.
                     trailingIcon.source: root.iconTriangleDown
-                    trailingIcon.size: 10
+                    trailingIcon.size: Theme.size.iconXSmall
                     // No token yet: "Select token ▾" in grey, a choice still to make, not a value.
                     trailingIcon.color: card.token ? Theme.palette.text : Theme.palette.textSecondary
                     onClicked: card.pickToken()
@@ -1364,23 +1385,28 @@ Item {
         spacing: Theme.spacing.small
 
         // ── header, as the Ethereum and Bitcoin wallets: the title and its help on the left;
-        // Accounts, the account picker and the network chip on the right ──
-        RowLayout {
+        // Accounts, the account picker and the network chip beside it, or under it on a phone ──
+        LogosItemLayout {
+            objectName: "uniswapHeader"
             Layout.fillWidth: true
             spacing: Theme.spacing.medium
 
             ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 2
+                spacing: Theme.spacing.tiny / 2
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: Theme.spacing.small
                     LogosText {
                         objectName: "appTitle"
+                        // Whole pixels: a layout rounds the width it gives, and a hair short wraps the line.
+                        Layout.preferredWidth: Math.ceil(implicitWidth)
+                        Layout.maximumWidth: Math.ceil(implicitWidth)
+                        Layout.fillWidth: true
                         text: "Uniswap"
                         color: Theme.palette.text
-                        font.pixelSize: 28
+                        font.pixelSize: Theme.typography.titleText
                         font.weight: Theme.typography.weightBold
+                        wrapMode: Text.WordWrap
                     }
                     LogosInfoButton {
                         objectName: "appHelp"
@@ -1397,70 +1423,77 @@ Item {
                 }
                 LogosText {
                     objectName: "appSubtitle"
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
                     text: "Swap tokens from your Ethereum accounts."
                     color: Theme.palette.textSecondary
                     font.pixelSize: Theme.typography.secondaryText
                 }
             }
 
-            // Kept in every state, the fully locked one included: it is where accounts are added.
-            HoverIcon {
-                objectName: "manageAccountsButton"
-                Layout.alignment: Qt.AlignVCenter
-                size: 32
-                iconSize: 16
-                iconSource: LogosIcons.grid
-                Accessible.name: "Accounts"
-                ToolTip.text: "Accounts"
-                ToolTip.visible: hovered
-                ToolTip.delay: 400
-                onClicked: root.askFor("evm.accounts.manage", "No app on this device manages accounts.")
-            }
-
-            // The kit's one-line picker, as the wallets have it. Its dropdown ends with the
-            // wallets still locked, one block per device app, each with its own Unlock.
-            Accounts.CompactAccountPicker {
-                id: accountPicker
-                objectName: "accountPicker"
-                visible: !root.noAccounts
-                Layout.alignment: Qt.AlignVCenter
-                Layout.preferredWidth: Math.min(320, root.width * 0.42)
-                entries: root.accountEntries
-                currentKey: root.selected
-                copyable: true
-                enabled: root.ready && root.accounts.length > 0
-                lockedWallets: root.lockedWallets
-                onPicked: function (entry) { if (root.ready) root.backend.selectAccount(entry.address) }
-                onCopied: function (v) { root.lastCopiedValue = v }
-                onUnlock: function (seeds) { root.unlockWallets(seeds) }
-            }
-
-            // This app's network, as a chip: it opens the Network sheet. Green on a mainnet,
-            // orange on a test network.
-            LogosBadge {
-                id: chainChip
-                objectName: "chainChip"
-                Layout.alignment: Qt.AlignVCenter
-                visible: root.ready
-                text: root.netKnown ? root.networkLabel() : "No network"
-                color: !root.netKnown ? Theme.palette.textSecondary
-                       : root.isTestnet ? Theme.palette.accentOrange : Theme.palette.success
-                Accessible.role: Accessible.Button
-                Accessible.name: "Network: " + text
-                HoverHandler { id: chainChipHover; cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: networkSheet.open() }
-                ToolTip.visible: chainChipHover.hovered
-                ToolTip.text: "Change network"
-                ToolTip.delay: 400
-            }
-            LogosBadge {
-                objectName: "verifiedChip"
-                Layout.alignment: Qt.AlignVCenter
-                readonly property string chip: root.chipState(root.vp, root.balancesRoute)
-                visible: root.ready && chip !== "hidden"
-                text: root.chipText(chip)
-                color: root.chipColor(chip)
-            }
+            meta: [
+                // Kept in every state, the fully locked one included: it is where accounts are added.
+                HoverIcon {
+                    objectName: "manageAccountsButton"
+                    Layout.alignment: Qt.AlignVCenter
+                    size: Theme.size.controlSmall
+                    iconSize: Theme.size.iconSmall
+                    iconSource: LogosIcons.grid
+                    Accessible.name: "Accounts"
+                    ToolTip.text: "Accounts"
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 400
+                    onClicked: root.askFor("evm.accounts.manage", "No app on this device manages accounts.")
+                },
+                // The kit's one-line picker, as the wallets have it. Its dropdown ends with the
+                // wallets still locked, one block per device app, each with its own Unlock. Under
+                // the title it takes the line, and starts its own below the button rather than
+                // shrinking past a readable name and address.
+                Accounts.CompactAccountPicker {
+                    id: accountPicker
+                    objectName: "accountPicker"
+                    visible: !root.noAccounts
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredWidth: Math.min(320, root.width * 0.42)
+                    Layout.minimumWidth: 160
+                    Layout.maximumWidth: 320
+                    Layout.fillWidth: true
+                    entries: root.accountEntries
+                    currentKey: root.selected
+                    copyable: true
+                    enabled: root.ready && root.accounts.length > 0
+                    lockedWallets: root.lockedWallets
+                    onPicked: function (entry) { if (root.ready) root.backend.selectAccount(entry.address) }
+                    onCopied: function (v) { root.lastCopiedValue = v }
+                    onUnlock: function (seeds) { root.unlockWallets(seeds) }
+                },
+                // This app's network, as a chip: it opens the Network sheet. Green on a mainnet,
+                // orange on a test network.
+                LogosBadge {
+                    id: chainChip
+                    objectName: "chainChip"
+                    Layout.alignment: Qt.AlignVCenter
+                    visible: root.ready
+                    text: root.netKnown ? root.networkLabel() : "No network"
+                    color: !root.netKnown ? Theme.palette.textSecondary
+                           : root.isTestnet ? Theme.palette.accentOrange : Theme.palette.success
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Network: " + text
+                    HoverHandler { id: chainChipHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: networkSheet.open() }
+                    ToolTip.visible: chainChipHover.hovered
+                    ToolTip.text: "Change network"
+                    ToolTip.delay: 400
+                },
+                LogosBadge {
+                    objectName: "verifiedChip"
+                    Layout.alignment: Qt.AlignVCenter
+                    readonly property string chip: root.chipState(root.vp, root.balancesRoute)
+                    visible: root.ready && chip !== "hidden"
+                    text: root.chipText(chip)
+                    color: root.chipColor(chip)
+                }
+            ]
         }
         // Fully locked only: one notice per device app, as the picker's footer groups them, so a
         // Keycard wallet sends the person to the Keycard app and a Keystore wallet to Keystore,
@@ -1553,7 +1586,7 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: false
             visible: root.pageError.length > 0
-            spacing: 8
+            spacing: Theme.spacing.small
             LogosText {
                 objectName: "errorLabel"
                 Layout.fillWidth: true
@@ -1849,8 +1882,8 @@ Item {
                                         Layout.alignment: Qt.AlignHCenter
                                         Layout.topMargin: -Theme.spacing.tiny
                                         Layout.bottomMargin: -Theme.spacing.tiny
-                                        size: 36
-                                        iconSize: 20
+                                        size: Theme.size.controlMedium
+                                        iconSize: Theme.size.iconMedium
                                         iconSource: root.iconArrowDown
                                         iconColor: Theme.palette.text
                                         enabled: swapPage.sell !== null || swapPage.buy !== null
@@ -1956,8 +1989,8 @@ Item {
                                                 }
                                                 LogosSpinner {
                                                     objectName: "feeTiersSpinner"
-                                                    implicitWidth: 14
-                                                    implicitHeight: 14
+                                                    implicitWidth: Theme.size.iconSmall
+                                                    implicitHeight: Theme.size.iconSmall
                                                     visible: root.feesPending
                                                     running: visible
                                                     ringColor: Theme.palette.textSecondary
@@ -2043,11 +2076,14 @@ Item {
                                     anchors.top: parent.top
                                     anchors.left: parent.left
                                     anchors.right: parent.right
-                                    height: 1
+                                    height: Theme.size.borderWidth
                                     color: Theme.palette.border
                                 }
-                                RowLayout {
+                                // The reason beside the button, or over it on a phone, where the
+                                // button takes the line.
+                                LogosItemLayout {
                                     id: swapActionRow
+                                    objectName: "swapActionRow"
                                     anchors.left: parent.left
                                     anchors.right: parent.right
                                     anchors.bottom: parent.bottom
@@ -2055,7 +2091,6 @@ Item {
                                     LogosText {
                                         id: swapReasonLabel
                                         objectName: "swapReason"
-                                        Layout.fillWidth: true
                                         visible: text.length > 0
                                         horizontalAlignment: Text.AlignRight
                                         textFormat: Text.PlainText
@@ -2066,25 +2101,27 @@ Item {
                                         text: swapForm.state === "ready" && advanced.error.length > 0
                                               ? "Fix the fee you set" : root.swapReason(swapForm.state)
                                     }
-                                    Item { Layout.fillWidth: true; visible: !swapReasonLabel.visible }
-                                    LogosSpinner {
-                                        objectName: "swapSubmitSpinner"
-                                        Layout.alignment: Qt.AlignVCenter
-                                        implicitWidth: 18
-                                        implicitHeight: 18
-                                        visible: root.swapSubmitting
-                                        running: visible
-                                        ringColor: Theme.palette.textSecondary
-                                    }
-                                    LogosButton {
-                                        objectName: "swapButton"
-                                        Layout.preferredWidth: 220
-                                        variant: LogosButton.Variant.Primary
-                                        text: "Review swap"
-                                        enabled: root.ready && !root.swapSubmitting
-                                                 && swapForm.state === "ready" && advanced.error.length === 0
-                                        onClicked: reviewDialog.open()
-                                    }
+                                    meta: [
+                                        LogosSpinner {
+                                            objectName: "swapSubmitSpinner"
+                                            Layout.alignment: Qt.AlignVCenter
+                                            implicitWidth: Theme.size.iconMedium
+                                            implicitHeight: Theme.size.iconMedium
+                                            visible: root.swapSubmitting
+                                            running: visible
+                                            ringColor: Theme.palette.textSecondary
+                                        },
+                                        LogosButton {
+                                            objectName: "swapButton"
+                                            Layout.preferredWidth: 220
+                                            Layout.fillWidth: true
+                                            variant: LogosButton.Variant.Primary
+                                            text: "Review swap"
+                                            enabled: root.ready && !root.swapSubmitting
+                                                     && swapForm.state === "ready" && advanced.error.length === 0
+                                            onClicked: reviewDialog.open()
+                                        }
+                                    ]
                                 }
                             }
                         }
@@ -2121,8 +2158,8 @@ Item {
                                     visible: !root.swapsKnown
                                     LogosSpinner {
                                         Layout.alignment: Qt.AlignHCenter
-                                        implicitWidth: 24
-                                        implicitHeight: 24
+                                        implicitWidth: Theme.size.controlXSmall
+                                        implicitHeight: Theme.size.controlXSmall
                                         visible: root.dataLoading
                                         running: visible
                                         ringColor: Theme.palette.textSecondary
@@ -2153,7 +2190,8 @@ Item {
                                         TapHandler { onTapped: root.openSwapDetail(modelData.requestId) }
                                         contentItem: ColumnLayout {
                                             spacing: Theme.spacing.tiny
-                                            RowLayout {
+                                            // The status beside the title, under it on a phone.
+                                            LogosItemLayout {
                                                 Layout.fillWidth: true
                                                 spacing: Theme.spacing.small
                                                 LogosText {
@@ -2161,10 +2199,9 @@ Item {
                                                     textFormat: Text.PlainText
                                                     text: root.swapTitle(modelData)
                                                     font.weight: Theme.typography.weightMedium
-                                                    elide: Text.ElideRight
-                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
                                                 }
-                                                LogosBadge {
+                                                meta: LogosBadge {
                                                     objectName: "swapStatus_" + modelData.requestId
                                                     text: root.statusText(modelData.status)
                                                     color: root.statusColor(modelData.status)
@@ -2177,7 +2214,7 @@ Item {
                                                     objectName: "swapWhen_" + modelData.requestId
                                                     Layout.fillWidth: true
                                                     textFormat: Text.PlainText
-                                                    elide: Text.ElideRight
+                                                    wrapMode: Text.Wrap
                                                     color: Theme.palette.textSecondary
                                                     font.pixelSize: Theme.typography.secondaryText
                                                     text: root.txWhen(modelData.timestamp)
@@ -2280,13 +2317,16 @@ Item {
                 ColumnLayout {
                     width: parent.width
                     spacing: Theme.spacing.small
-                    RowLayout {
+                    // Back, the swap wrapped beside it, and its status beside that or under it.
+                    LogosItemLayout {
                         Layout.fillWidth: true
-                        HoverIcon {
+                        spacing: Theme.spacing.small
+                        leading: HoverIcon {
                             objectName: "swapDetailBackButton"
-                            size: 32
-                            iconSize: 16
+                            size: Theme.size.controlSmall
+                            iconSize: Theme.size.iconSmall
                             iconSource: root.iconArrowLeft
+                            Accessible.name: "Back"
                             onClicked: root.back()
                         }
                         LogosText {
@@ -2295,10 +2335,9 @@ Item {
                             text: root.swapTitle(swapDetail.bundle)
                             font.pixelSize: Theme.typography.panelTitleText
                             font.weight: Theme.typography.weightMedium
-                            elide: Text.ElideRight
-                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
                         }
-                        LogosBadge {
+                        meta: LogosBadge {
                             objectName: "swapDetailStatus"
                             text: root.statusText(swapDetail.bundle.status)
                             color: root.statusColor(swapDetail.bundle.status)
@@ -2353,16 +2392,16 @@ Item {
                             Layout.fillWidth: true
                             contentItem: ColumnLayout {
                                 spacing: Theme.spacing.tiny
-                                RowLayout {
+                                LogosItemLayout {
                                     Layout.fillWidth: true
+                                    spacing: Theme.spacing.small
                                     LogosText {
                                         objectName: "swapLegLabel_" + index
                                         textFormat: Text.PlainText
                                         text: (index + 1) + ". " + (modelData.label || "")
-                                        Layout.fillWidth: true
-                                        elide: Text.ElideRight
+                                        wrapMode: Text.Wrap
                                     }
-                                    LogosBadge {
+                                    meta: LogosBadge {
                                         objectName: "swapLegStatus_" + index
                                         text: root.statusText(modelData.status)
                                         color: root.statusColor(modelData.status)
@@ -2417,9 +2456,8 @@ Item {
         id: networkSheet
         objectName: "networkSheet"
         title: "Network"
-        anchors.centerIn: parent
-        width: Math.min((parent ? parent.width : 600) - 40, 460)
-        contentItem: ColumnLayout {
+        preferredWidth: 460
+        body: ColumnLayout {
             spacing: Theme.spacing.small
             LogosText {
                 objectName: "networkSheetNote"
@@ -2455,10 +2493,8 @@ Item {
         id: feeSheet
         objectName: "feeSheet"
         title: "Fee"
-        anchors.centerIn: parent
-        width: Math.min((parent ? parent.width : 600) - 40, 460)
-        height: Math.min(implicitHeight, (parent ? parent.height : 700) - 40)
-        contentItem: ColumnLayout {
+        preferredWidth: 460
+        body: ColumnLayout {
             spacing: Theme.spacing.medium
             SwapFeeTierPicker {
                 id: tierGroup
@@ -2515,11 +2551,9 @@ Item {
         id: slippageSheet
         objectName: "slippageSheet"
         title: "Max slippage"
-        anchors.centerIn: parent
-        width: Math.min((parent ? parent.width : 600) - 40, 460)
-        height: Math.min(implicitHeight, (parent ? parent.height : 700) - 40)
+        preferredWidth: 460
         onClosed: sheetPrefs.applyFields()
-        contentItem: SwapPrefs {
+        body: SwapPrefs {
             id: sheetPrefs
             prefix: "sheet"
             heading: false
@@ -2539,10 +2573,9 @@ Item {
         id: tokenPicker
         objectName: "tokenPicker"
         title: swapPage.picking === "sell" ? "Sell which token?" : "Buy which token?"
-        anchors.centerIn: parent
-        width: 460
+        preferredWidth: 460
         onOpened: { pickerSearch.text = ""; root.backend.searchTokens("") }
-        contentItem: ColumnLayout {
+        body: ColumnLayout {
             spacing: Theme.spacing.small
             LogosSearchBar {
                 id: pickerSearch
@@ -2594,7 +2627,8 @@ Item {
                     readonly property var row: model
                     objectName: "tokenPick_" + row.key
                     width: ListView.view.width
-                    implicitHeight: 52
+                    // Taller when the name and address wrap on a phone.
+                    implicitHeight: Math.max(52, implicitContentHeight + topPadding + bottomPadding)
                     onClicked: {
                         swapPage.selectToken(swapPage.picking, root.tokenByKey(row.key))
                         tokenPicker.close()
@@ -2619,12 +2653,13 @@ Item {
                                     font.pixelSize: Theme.typography.secondaryText
                                 }
                             }
+                            // Wrapped, never cut: the address is what tells two tokens of one name apart.
                             LogosText {
                                 textFormat: Text.PlainText
                                 text: (pickRow.row.name || "") + (pickRow.row.native === true ? "" : "  " + root.shortAddr(pickRow.row.address))
                                 color: Theme.palette.textSecondary
                                 font.pixelSize: Theme.typography.secondaryText
-                                elide: Text.ElideRight
+                                wrapMode: Text.Wrap
                                 Layout.fillWidth: true
                             }
                         }
@@ -2678,20 +2713,23 @@ Item {
     LogosDialog {
         objectName: "pendingDialog"
         title: "Waiting for approval"
-        anchors.centerIn: parent
         visible: root.swapPending
-        contentItem: ColumnLayout {
+        body: ColumnLayout {
+            spacing: Theme.spacing.small
             LogosText {
                 objectName: "pendingLabel"
+                Layout.fillWidth: true
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
                 text: root.approvalNote.length > 0
                       ? root.approvalNote
                       : "Waiting for this swap to be approved."
             }
+            // Its line is kept while nothing is being sent, so the sheet doesn't jump as a
+            // poll starts and ends.
             LogosText {
                 objectName: "pendingPollingNote"
-                visible: root.ready && root.backend.swapPolling
+                opacity: root.ready && root.backend.swapPolling ? 1 : 0
                 color: Theme.palette.textSecondary
                 font.pixelSize: Theme.typography.secondaryText
                 text: "Sending…"
@@ -2708,11 +2746,12 @@ Item {
     LogosDialog {
         objectName: "swapOutcomeDialog"
         title: root.swapOutcome.status === "broadcast" ? "Sent" : "Not sent"
-        anchors.centerIn: parent
         visible: root.showOutcome
-        contentItem: ColumnLayout {
+        body: ColumnLayout {
+            spacing: Theme.spacing.small
             LogosText {
                 objectName: "swapOutcomeLabel"
+                Layout.fillWidth: true
                 Layout.maximumWidth: 420
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
@@ -2749,21 +2788,24 @@ Item {
                     }
                 }
             }
-            RowLayout {
+            LogosButtonRow {
                 Layout.fillWidth: true
-                spacing: Theme.spacing.small
-                LogosButton {
-                    objectName: "swapOutcomeDismiss"
-                    text: "Done"
-                    onClicked: { root.dismissOutcome(); swapPage.clearForm() }
-                }
-                Item { Layout.fillWidth: true }
-                LogosButton {
-                    objectName: "swapOutcomeViewActivity"
-                    visible: root.swapOutcome.status === "broadcast"
-                    text: "View in Activity"
-                    onClicked: { root.dismissOutcome(); swapPage.clearForm(); root.selectTab(1) }
-                }
+                stackOnPhone: false
+                leftActions: [
+                    LogosButton {
+                        objectName: "swapOutcomeDismiss"
+                        text: "Done"
+                        onClicked: { root.dismissOutcome(); swapPage.clearForm() }
+                    }
+                ]
+                rightActions: [
+                    LogosButton {
+                        objectName: "swapOutcomeViewActivity"
+                        visible: root.swapOutcome.status === "broadcast"
+                        text: "View in Activity"
+                        onClicked: { root.dismissOutcome(); swapPage.clearForm(); root.selectTab(1) }
+                    }
+                ]
             }
         }
     }

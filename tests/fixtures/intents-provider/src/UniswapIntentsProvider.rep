@@ -1,0 +1,11 @@
+#include <QString>
+
+class UniswapIntentsProvider
+{
+    // { intent, params, requester } of the newest delivery, and how many there were.
+    PROP(QString lastJson="{}" READONLY)
+    PROP(int delivered=0 READONLY)
+
+    // How the next deliveries of `intent` are answered: ok, or refused with `error`.
+    SLOT(void setAnswer(QString intent, bool ok, QString error))
+}
