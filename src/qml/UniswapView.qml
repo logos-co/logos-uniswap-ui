@@ -82,16 +82,24 @@ Item {
         && backend.lastSwapOutcomeJson !== ""
         && backend.lastSwapOutcomeJson !== root.dismissedOutcome
 
-    // Ask whoever provides a capability to take over. The provider declares these hand-offs,
-    // so the user stays there and this callback only ever runs to report that nobody went.
+    // Ask whoever provides a capability to take over, through the backend and intents_module.
+    // The provider declares these hand-offs, so the user stays there and the answer only ever
+    // matters to say that nobody went.
+    property var handoffUnavailable: ({})
     function askFor(intent, whenUnavailable) {
         root.intentNote = ""
-        logos.request(intent, ({}), function (res) {
-            if (res.ok || res.error === "cancelled") return
-            root.intentNote = res.error === "unavailable"
-                ? whenUnavailable
-                : "That request did not go through (" + res.error + ")."
-        })
+        var words = root.handoffUnavailable; words[intent] = whenUnavailable; root.handoffUnavailable = words
+        if (intent === "evm.accounts.manage") root.backend.askManageAccounts()
+        else if (intent === "evm.token_lists.configure") root.backend.askConfigureTokenLists()
+    }
+    readonly property var handoff: ready ? j(backend.handoffJson, "{}") : ({})
+    onHandoffChanged: {
+        var h = root.handoff
+        if (h.state === "asking") root.intentNote = ""
+        if (h.state !== "error" || h.error === "cancelled") return
+        root.intentNote = h.error === "unavailable"
+            ? (root.handoffUnavailable[h.intent] || "No app on this device can do that.")
+            : "That request did not go through (" + h.error + ")."
     }
 
     // The wallets still locked: their accounts show once the person unlocks them.
@@ -103,40 +111,32 @@ Item {
     property string unlockNote: ""
     function unlockWallets(seeds) {
         root.unlockNote = ""
-        logos.request("wallets.unlock", ({ seeds: seeds }), function (res) {
-            if (res.ok) { root.backend.refresh(); return }
-            if (res.error === "cancelled") return
-            root.unlockNote = res.error === "unavailable"
-                ? "No app on this device unlocks wallets."
-                : "The wallet was not unlocked. Try again."
-        })
+        root.backend.askUnlockWallets(JSON.stringify({ seeds: seeds }))
+    }
+    // The backend reads again once they are unlocked.
+    readonly property var unlockAsk: ready ? j(backend.unlockJson, "{}") : ({})
+    onUnlockAskChanged: {
+        var u = root.unlockAsk
+        if (u.state === "asking") root.unlockNote = ""
+        if (u.state !== "error" || u.error === "cancelled") return
+        root.unlockNote = u.error === "unavailable"
+            ? "No app on this device unlocks wallets."
+            : "The wallet was not unlocked. Try again."
     }
 
-    // Codes that mean the intent path is CLOSED and no human is looking at the record; the
-    // wallet's rule, verbatim, for the reasons written beside it there. `unavailable` is NOT
-    // on the list: the signer may be openable by hand, and withdrawing there would delete the
-    // record the user was just told to go and approve. Nor is `cancelled`, which is not final:
-    // Back and a newer request leave the record approvable, and a Reject settles by status.
-    function intentPathIsClosed(error) {
-        return error === "bad_request" || error === "not_declared" || error === "timeout"
-    }
-
-    // Point a signer at the swap now waiting on a human. The result is ADVISORY: the sender's
-    // status is what settles the swap.
-    function askToApprove() {
-        var handle = root.ready ? root.backend.pendingApprovalHandle : ""
-        if (handle === "") return
-        root.approvalNote = ""
-        logos.request("evm.signing.approve", ({ handle: handle }), function (res) {
-            // An answer about a swap that is no longer the pending one moves nothing.
-            if (!root.ready || root.backend.pendingApprovalHandle !== handle) return
-            if (res.ok || res.error === "cancelled") return
-            root.approvalNote = res.error === "unavailable"
-                ? "Approve this swap in the Signer app to send it."
-                : "Could not reach a signer (" + res.error + ")."
-            if (root.intentPathIsClosed(res.error))
-                root.backend.cancelSwap()
-        })
+    // The backend points a signer at the swap waiting on a human as its handle arrives, and
+    // withdraws the swap when the intent path is closed. The answer is ADVISORY: the sender's
+    // status is what settles the swap. An answer about a swap that is no longer the pending
+    // one says nothing here.
+    readonly property var approvalAsk: ready ? j(backend.approvalAskJson, "{}") : ({})
+    onApprovalAskChanged: {
+        var a = root.approvalAsk
+        if (!root.ready || a.handle === undefined || a.handle !== root.backend.pendingApprovalHandle) return
+        if (a.state === "asking") root.approvalNote = ""
+        if (a.state !== "error" || a.error === "cancelled") return
+        root.approvalNote = a.error === "unavailable"
+            ? "Approve this swap in the Signer app to send it."
+            : "Could not reach a signer (" + a.error + ")."
     }
 
     Connections {
@@ -157,7 +157,7 @@ Item {
             }
         }
         function onPendingApprovalHandleChanged() {
-            if (root.backend.pendingApprovalHandle !== "") root.askToApprove()
+            if (root.backend.pendingApprovalHandle !== "") root.approvalNote = ""
         }
         function onLastSwapOutcomeJsonChanged() {
             if (root.backend.lastSwapOutcomeJson === "") root.dismissedOutcome = ""

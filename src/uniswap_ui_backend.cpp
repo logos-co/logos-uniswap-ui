@@ -15,6 +15,9 @@ constexpr int kSendPollMs = 1500;
 constexpr int kPendingPollMs = 5000;
 constexpr int kVerifiedPollMs = 5000;
 constexpr int kMaxSilentPolls = 3;
+const QString kIntentsModule = QStringLiteral("intents_module");
+constexpr int kIntentCallMs = 10000;
+
 // One mainnet block. A quote re-priced faster than the chain moves learns nothing new.
 constexpr int kQuotePollMs = 12000;
 // Rows per page of the catalogue. The rest follows as the picker scrolls; nothing is cut.
@@ -235,8 +238,124 @@ void UniswapUiBackend::onContextReady()
         if (address.isEmpty() || address.compare(selectedAccount(), Qt::CaseInsensitive) == 0)
             QTimer::singleShot(0, this, [this] { loadBalancesAndSwaps(); });
     });
+    // A request of this app's was answered: pull the answer, on a clean stack.
+    modules().bind_intents(kIntentsModule).onSettled([this](const QString &handle) {
+        QTimer::singleShot(0, this, [this, handle] {
+            if (handle == m_handoffAsk.handle)
+                fetchIntentResult(m_handoffAsk, handle,
+                                  [this](const QJsonObject &s) { setHandoffJson(toJson(s)); });
+            else if (handle == m_unlockAsk.handle)
+                fetchIntentResult(m_unlockAsk, handle, [this](const QJsonObject &s) {
+                    setUnlockJson(toJson(s));
+                    if (s.value(QStringLiteral("state")).toString() == QLatin1String("ok"))
+                        refresh();
+                });
+            else if (handle == m_approvalAsk.handle)
+                fetchIntentResult(m_approvalAsk, handle,
+                                  [this](const QJsonObject &s) { publishApprovalAsk(s); });
+        });
+    });
 
     refresh();
+}
+
+// ── asking other apps, through intents_module ──────────────────────────────────────────
+
+void UniswapUiBackend::askThrough(IntentAsk &ask, const QString &intent, const QJsonObject &params,
+                                  const QJsonObject &opened, const Publish &publish)
+{
+    withdraw(ask.begin(opened));
+    publish(ask.state(QStringLiteral("asking")));
+    if (!isContextReady()) {
+        publish(ask.state(QStringLiteral("error"), QStringLiteral("failed")));
+        return;
+    }
+    const int n = ask.number;
+    modules().bind_intents(kIntentsModule).requestAsyncResult(intent, toJson(params),
+        [this, &ask, n, publish](logos::AsyncResult<QString> reply) {
+            IntentAsk::Open stale;
+            const QJsonObject s = ask.requested(n, reply.ok(), parseObject(reply.value), &stale);
+            withdraw(stale);
+            if (s.isEmpty())
+                return;
+            publish(s);
+            // It may have settled before this reply.
+            if (s.value(QStringLiteral("state")).toString() == QLatin1String("waiting"))
+                fetchIntentResult(ask, ask.handle, publish);
+        },
+        Timeout(kIntentCallMs));
+}
+
+void UniswapUiBackend::fetchIntentResult(IntentAsk &ask, const QString &handle, const Publish &publish)
+{
+    if (handle.isEmpty() || handle != ask.handle || !isContextReady())
+        return;
+    modules().bind_intents(kIntentsModule).resultAsyncResult(handle, ask.receipt,
+        [this, &ask, handle, publish](logos::AsyncResult<QString> reply) {
+            const QJsonObject s = ask.resulted(handle, reply.ok(), parseObject(reply.value));
+            if (!s.isEmpty())
+                publish(s);
+        },
+        Timeout(kIntentCallMs));
+}
+
+void UniswapUiBackend::withdraw(const IntentAsk::Open &open)
+{
+    if (open.handle.isEmpty() || !isContextReady())
+        return;
+    modules().bind_intents(kIntentsModule).cancelAsyncResult(open.handle, open.receipt,
+        [](logos::AsyncResult<QString>) {}, Timeout(kIntentCallMs));
+}
+
+void UniswapUiBackend::askManageAccounts()
+{
+    const QString intent = QStringLiteral("evm.accounts.manage");
+    askThrough(m_handoffAsk, intent, QJsonObject(), QJsonObject{{QStringLiteral("intent"), intent}},
+               [this](const QJsonObject &s) { setHandoffJson(toJson(s)); });
+}
+
+void UniswapUiBackend::askConfigureTokenLists()
+{
+    const QString intent = QStringLiteral("evm.token_lists.configure");
+    askThrough(m_handoffAsk, intent, QJsonObject(), QJsonObject{{QStringLiteral("intent"), intent}},
+               [this](const QJsonObject &s) { setHandoffJson(toJson(s)); });
+}
+
+void UniswapUiBackend::askUnlockWallets(QString paramsJson)
+{
+    askThrough(m_unlockAsk, QStringLiteral("wallets.unlock"), parseObject(paramsJson), QJsonObject(),
+               [this](const QJsonObject &s) {
+                   setUnlockJson(toJson(s));
+                   if (s.value(QStringLiteral("state")).toString() == QLatin1String("ok"))
+                       refresh();
+               });
+}
+
+void UniswapUiBackend::setApprovalHandle(const QString &handle)
+{
+    if (handle == pendingApprovalHandle())
+        return;
+    // The signer asked about the previous swap has nothing left to approve.
+    if (!pendingApprovalHandle().isEmpty())
+        withdraw(m_approvalAsk.drop());
+    setPendingApprovalHandle(handle);
+    if (handle.isEmpty())
+        return;
+    askThrough(m_approvalAsk, QStringLiteral("evm.signing.approve"),
+               QJsonObject{{QStringLiteral("handle"), handle}},
+               QJsonObject{{QStringLiteral("handle"), handle}},
+               [this](const QJsonObject &s) { publishApprovalAsk(s); });
+}
+
+void UniswapUiBackend::publishApprovalAsk(const QJsonObject &state)
+{
+    // Published first: the view reads it against the swap still waiting.
+    setApprovalAskJson(toJson(state));
+    const QString handle = state.value(QStringLiteral("handle")).toString();
+    if (state.value(QStringLiteral("state")).toString() == QLatin1String("error")
+        && intentPathIsClosed(state.value(QStringLiteral("error")).toString())
+        && !handle.isEmpty() && handle == pendingApprovalHandle())
+        cancelSwap();
 }
 
 void UniswapUiBackend::loadNetwork()
@@ -597,7 +716,7 @@ void UniswapUiBackend::submitSwap(QString requestJson)
             if (!a.accepted)
                 return;
             setLastSwapOutcomeJson(QString());
-            setPendingApprovalHandle(a.handle);
+            setApprovalHandle(a.handle);
             setPendingRequestId(a.requestId);
             m_sendPoll.start();
         },
@@ -631,7 +750,7 @@ void UniswapUiBackend::pollSwap()
                 return;
             if (failed(reply, QStringLiteral("swap"))) {
                 m_sendPoll.stop();
-                setPendingApprovalHandle(QString());
+                setApprovalHandle(QString());
                 setPendingRequestId(QString());
                 return;
             }
@@ -649,7 +768,7 @@ void UniswapUiBackend::pollSwap()
             // Published BEFORE the pending id clears, so the waiting dialog is never
             // replaced by nothing.
             setLastSwapOutcomeJson(toJson(outcome));
-            setPendingApprovalHandle(QString());
+            setApprovalHandle(QString());
             setPendingRequestId(QString());
             refresh();
             const QString reason = settled.value(QStringLiteral("reason")).toString();
@@ -666,7 +785,7 @@ void UniswapUiBackend::cancelSwap()
     modules().uniswap_backend.cancel_swap(pendingRequestId());
     m_sendPoll.stop();
     setLastSwapOutcomeJson(QStringLiteral("{\"status\":\"cancelled\"}"));
-    setPendingApprovalHandle(QString());
+    setApprovalHandle(QString());
     setPendingRequestId(QString());
 }
 

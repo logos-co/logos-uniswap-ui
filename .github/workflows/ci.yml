@@ -2,7 +2,7 @@ name: CI
 
 # The offline half of this view's suite — the half that needs no app.
 #
-# What runs: the C++ table over the pure headers in src/, the two QML
+# What runs: the C++ tables over the pure headers in src/, the two QML
 # probes that load the real view against a fabricated backend, and the source
 # assertions in assert_ui.py.
 #
@@ -119,12 +119,12 @@ jobs:
             grep -q -- "--- $p.qml" /tmp/tables.log \
               || { echo "::error::probe never ran: $p"; exit 1; }
           done
-          # One table and three probes each sign off with one RESULT line, and a
+          # Two tables and three probes each sign off with one RESULT line, and a
           # probe that reaches its last phase is the only thing that prints one.
           n=$(grep -c "RESULT: ALL PASS" /tmp/tables.log)
-          echo "sections that reported: $n"; [ "$n" -ge 4 ]
+          echo "sections that reported: $n"; [ "$n" -ge 5 ]
           n=$(grep -c "  PASS  " /tmp/tables.log)
-          echo "assertions: $n"; [ "$n" -ge 172 ]
+          echo "assertions: $n"; [ "$n" -ge 198 ]
 
   kit:
     name: src/qml/kit is logos-evm-tx-kit as pinned

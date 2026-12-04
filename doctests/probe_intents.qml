@@ -1,9 +1,10 @@
 // Asking other apps for things, LOADED and DRIVEN, with no app, no backend and no shell.
 //
-// Three of this view's controls name a CAPABILITY rather than an app, and the shell resolves
-// it. What matters is which intent goes out, what travels with it, and that each answer
-// lands somewhere sensible — including "nobody can do this", which has to leave the user
-// with an instruction.
+// Three of this view's controls name a CAPABILITY rather than an app; the backend asks
+// intents_module for it, and reports each step. What matters here is which ask goes out, that
+// the view never asks on Basecamp's QML path, and that each answer lands somewhere sensible —
+// including "nobody can do this", which has to leave the user with an instruction. What the
+// backend makes of intents_module's replies is doctests/test_intents.cpp's.
 import QtQuick
 
 Item {
@@ -44,18 +45,19 @@ Item {
         return true
     }
 
-    property var requests: []
-    property var reply: null
-    function lastRequest() { return probe.requests.length ? probe.requests[probe.requests.length - 1] : ({ intent: "<none>", params: {} }) }
-    function answer(res) { var cb = probe.reply; probe.reply = null; if (cb) cb(res) }
+    // The asks the view handed its backend, newest last.
+    property var asks: []
+    function lastAsk() { return probe.asks.length ? probe.asks[probe.asks.length - 1] : "<none>" }
+    function asked(a) { var r = probe.asks; r.push(a); probe.asks = r }
     property int cancels: 0
+    // Anything the view tries on Basecamp's QML intent path.
+    property int qmlPath: 0
 
     property var logos: ({
         module: function (n) { return fake }, isViewModuleReady: function (n) { return true },
-        request: function (intent, params, cb) {
-            var r = probe.requests; r.push({ intent: intent, params: params }); probe.requests = r; probe.reply = cb
-        }
+        request: function () { probe.qmlPath++ }, respond: function () { probe.qmlPath++ }
     })
+    function state(o) { return JSON.stringify(o) }
 
     QtObject {
         id: fake
@@ -88,6 +90,12 @@ Item {
         property string lastSwapOutcomeJson: ""
         property string swapsJson: "[]"
         property bool sweepingReceipts: false
+        property string handoffJson: "{}"
+        property string unlockJson: "{}"
+        property string approvalAskJson: "{}"
+        function askManageAccounts() { probe.asked("askManageAccounts") }
+        function askConfigureTokenLists() { probe.asked("askConfigureTokenLists") }
+        function askUnlockWallets(seeds) { probe.asked("askUnlockWallets " + seeds) }
         function refresh() {}
         function selectAccount(a) {}
         function searchTokens(q) {}
@@ -119,61 +127,71 @@ Item {
         interval: 200
         onTriggered: {
             var v = view.item
-            console.log("a swap waiting on a human. The handle arriving is what asks — nobody clicks")
+            console.log("a swap waiting on a human. The backend asks a signer as the handle arrives; the view doesn't")
             fake.pendingRequestId = "snd_1"
             fake.pendingApprovalHandle = probe.handle
-            check("the signing intent went out", probe.lastRequest().intent, "evm.signing.approve")
-            check("...carrying the KEYSTORE's handle, not our request id", probe.lastRequest().params.handle, probe.handle)
+            check("nothing went out on the QML path", probe.qmlPath, 0)
+            check("...and nothing asked of the backend either", probe.asks.length, 0)
             check("the waiting dialog says so", probe.inDialog("pendingDialog", "pendingLabel").text, "Waiting for this swap to be approved.")
 
             console.log("")
-            console.log("the answers. Success and a refusal by the human say nothing here")
-            probe.answer({ ok: true })
+            console.log("the backend's answers. Success and a refusal by the human say nothing here")
+            fake.approvalAskJson = probe.state({ n: 1, handle: probe.handle, state: "asking" })
+            fake.approvalAskJson = probe.state({ n: 1, handle: probe.handle, state: "ok" })
             check("success writes no note", v.approvalNote, "")
-            fake.pendingApprovalHandle = ""; fake.pendingApprovalHandle = probe.handle
-            probe.answer({ ok: false, error: "unavailable" })
+            fake.approvalAskJson = probe.state({ n: 2, handle: probe.handle, state: "error", error: "unavailable" })
             check("unavailable puts the manual instruction back", v.approvalNote, probe.oldSignerText)
-            check("...and does NOT withdraw the record", probe.cancels, 0)
+            check("...and the view withdraws nothing itself", probe.cancels, 0)
             check("...the dialog now carries it", probe.inDialog("pendingDialog", "pendingLabel").text, probe.oldSignerText)
-            fake.pendingApprovalHandle = ""; fake.pendingApprovalHandle = probe.handle
-            probe.answer({ ok: false, error: "cancelled" })
-            check("cancelled is not final (Back, a newer request, Reject): nothing is withdrawn", probe.cancels, 0)
+            fake.approvalAskJson = probe.state({ n: 3, handle: probe.handle, state: "asking" })
+            check("a new ask clears the note", v.approvalNote, "")
+            fake.approvalAskJson = probe.state({ n: 3, handle: probe.handle, state: "error", error: "cancelled" })
+            check("cancelled is not final (Back, a newer request, Reject): no note", v.approvalNote, "")
             check("...and the dialog keeps waiting", probe.inDialog("pendingDialog", "pendingLabel").text, "Waiting for this swap to be approved.")
-            fake.pendingApprovalHandle = ""
-            fake.pendingRequestId = "snd_2"; fake.pendingApprovalHandle = probe.handle
-            probe.answer({ ok: false, error: "timeout" })
-            check("timeout: the path is closed, the record is withdrawn", probe.cancels, 1)
-            check("...and the note says what happened", v.approvalNote, "Could not reach a signer (timeout).")
-            fake.pendingRequestId = "snd_3"; fake.pendingApprovalHandle = probe.handle
-            probe.answer({ ok: false, error: "bad_request" })
-            check("bad_request too", probe.cancels, 2)
+            fake.approvalAskJson = probe.state({ n: 4, handle: probe.handle, state: "error", error: "timeout" })
+            check("timeout: the note says what happened", v.approvalNote, "Could not reach a signer (timeout).")
+            check("...and the view still withdraws nothing: the backend does", probe.cancels, 0)
 
             console.log("")
             console.log("an answer about a swap that is no longer the pending one moves nothing")
-            fake.pendingRequestId = "snd_4"; fake.pendingApprovalHandle = "ksh_earlier"
-            var late = probe.reply
             fake.pendingApprovalHandle = ""; fake.pendingRequestId = "snd_5"; fake.pendingApprovalHandle = probe.handle
-            late({ ok: false, error: "timeout" })
-            check("a late timeout for the earlier swap withdraws nothing", probe.cancels, 2)
-            check("...this one is still pending", fake.pendingRequestId, "snd_5")
-            check("...and its note is not written over", v.approvalNote, "")
-            probe.answer({ ok: true }); fake.pendingApprovalHandle = ""; fake.pendingRequestId = ""
+            check("a new swap's handle clears the note", v.approvalNote, "")
+            fake.approvalAskJson = probe.state({ n: 5, handle: "ksh_earlier", state: "error", error: "timeout" })
+            check("a late timeout for the earlier swap writes nothing", v.approvalNote, "")
+            fake.pendingApprovalHandle = ""; fake.pendingRequestId = ""
 
             console.log("")
             console.log("the hand-offs: Accounts and Token lists name a capability, and nobody may hold it")
             press("manageAccountsButton")
-            check("Accounts asks for the accounts intent", probe.lastRequest().intent, "evm.accounts.manage")
-            probe.answer({ ok: false, error: "unavailable" })
+            check("Accounts asks the backend for the accounts intent", probe.lastAsk(), "askManageAccounts")
+            fake.handoffJson = probe.state({ n: 1, intent: "evm.accounts.manage", state: "error", error: "unavailable" })
             check("...and says so when nobody offers it", v.intentNote, "No app on this device manages accounts.")
             v.selectTab(2)
             press("tokenListsEntry")
-            check("Token lists asks for the token-lists intent", probe.lastRequest().intent, "evm.token_lists.configure")
-            probe.answer({ ok: false, error: "unavailable" })
+            check("Token lists asks for the token-lists intent", probe.lastAsk(), "askConfigureTokenLists")
+            check("...clearing the last note at once", v.intentNote, "")
+            fake.handoffJson = probe.state({ n: 2, intent: "evm.token_lists.configure", state: "error", error: "unavailable" })
             check("...with its own instruction", v.intentNote, "No app on this device manages token lists.")
-            probe.answer({ ok: true })
-            press("tokenListsEntry")
-            probe.answer({ ok: true })
+            fake.handoffJson = probe.state({ n: 3, intent: "evm.token_lists.configure", state: "error", error: "failed" })
+            check("another refusal is said as it came", v.intentNote, "That request did not go through (failed).")
+            fake.handoffJson = probe.state({ n: 4, intent: "evm.token_lists.configure", state: "asking" })
+            fake.handoffJson = probe.state({ n: 4, intent: "evm.token_lists.configure", state: "ok" })
             check("a hand-off that went through leaves no note", v.intentNote, "")
+
+            console.log("")
+            console.log("unlocking: the seeds go to the backend, and a refusal is said in words")
+            v.unlockWallets(["s1", "s2"])
+            check("Unlock asks the backend, with the locked wallets' seeds", probe.lastAsk(), 'askUnlockWallets {"seeds":["s1","s2"]}')
+            fake.unlockJson = probe.state({ n: 1, state: "error", error: "unavailable" })
+            check("...and says so when nobody unlocks wallets", v.unlockNote, "No app on this device unlocks wallets.")
+            fake.unlockJson = probe.state({ n: 2, state: "asking" })
+            check("a new unlock clears it", v.unlockNote, "")
+            fake.unlockJson = probe.state({ n: 2, state: "error", error: "bad_request" })
+            check("...another refusal asks to try again", v.unlockNote, "The wallet was not unlocked. Try again.")
+            fake.unlockJson = probe.state({ n: 3, state: "asking" })
+            fake.unlockJson = probe.state({ n: 3, state: "error", error: "cancelled" })
+            check("cancelled says nothing", v.unlockNote, "")
+            check("and nothing at all went out on the QML path", probe.qmlPath, 0)
 
             console.log("")
             console.log("the outcome dialog, when the swap settles")

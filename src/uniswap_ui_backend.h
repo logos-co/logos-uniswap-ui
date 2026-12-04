@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -7,6 +9,7 @@
 
 #include "uniswap_ui_apply.h"
 #include "uniswap_ui_guard.h"
+#include "uniswap_ui_intents.h"
 #include "uniswap_ui_scope.h"
 #include "rep_uniswap_ui_source.h"
 #include "logos_module_context.h"
@@ -41,6 +44,9 @@ public:
     void cancelSwap() override;
     void refreshSwaps() override;
     void refreshPending() override;
+    void askManageAccounts() override;
+    void askConfigureTokenLists() override;
+    void askUnlockWallets(QString paramsJson) override;
 
     /// The two halves of the selection, overridden onto publishSelection() below, so a
     /// handler that publishes an account or a network gets the withdrawal whether it asked
@@ -83,6 +89,18 @@ private:
     void refreshSoon();
     void surfaceSwapError(const QString &error);
 
+    using Publish = std::function<void(const QJsonObject &state)>;
+    // Ask intents_module for `intent` as `ask`'s newest request, publishing each step; a
+    // request it replaces is withdrawn. The answer comes as `settled` fires (onContextReady).
+    void askThrough(IntentAsk &ask, const QString &intent, const QJsonObject &params,
+                    const QJsonObject &opened, const Publish &publish);
+    void fetchIntentResult(IntentAsk &ask, const QString &handle, const Publish &publish);
+    void withdraw(const IntentAsk::Open &open);
+    // The swap waiting on a human, and the signer asked to look at it: every change of the
+    // approval handle goes through here.
+    void setApprovalHandle(const QString &handle);
+    void publishApprovalAsk(const QJsonObject &state);
+
     bool m_inFlight = false;
     bool m_networkRetry = false;
     bool m_refreshAgain = false;
@@ -111,4 +129,8 @@ private:
     QJsonObject m_settings;
     quint64 m_dataGen = 0;
     quint64 m_quoteGen = 0;
+
+    IntentAsk m_handoffAsk;
+    IntentAsk m_unlockAsk;
+    IntentAsk m_approvalAsk;
 };

@@ -16,7 +16,7 @@ sheet: **Fee** (the tiers, the network fee and the sender's figures, the overrid
 transactions it took. **Settings**: slippage and deadline, and the two hand-offs to the apps
 that manage accounts and token lists.
 
-## Backend
+## Backend and intents
 
 The backend runs as the core module `uniswap_ui_backend` (`"backend": "module"`), not in
 ui-host. It keeps nothing on disk: slippage, deadline and the network choice live for the
@@ -24,6 +24,17 @@ session. Its one dependency, `uniswap_backend`, publishes its flake's `packages`
 `config`, so the builder cannot find the modules under it; the flake hands them to Basecamp
 itself (`--dep-package`) as this lock pins them, for `nix run`, `.#ui-dev` and
 `.#ui-tests`, until `logos-uniswap-backend` publishes its `config`.
+
+The app asks for four intents and provides none: `evm.signing.approve` and `wallets.unlock`
+(the Signer app), `evm.accounts.manage` (Keystore, Keycard) and `evm.token_lists.configure`
+(Token Lists). The backend asks them through `intents_module`, never the view: the view hands
+it what to ask (`askManageAccounts`, `askConfigureTokenLists`, `askUnlockWallets`) and reads
+how each went (`handoffJson`, `unlockJson`), and the backend points a signer at a swap as
+soon as one waits on a human (`approvalAskJson`), withdrawing the swap when the path to a
+signer is closed. A newer request withdraws the one it replaces. The view says what happened
+in its own words. A provider still answering only on Basecamp's QML intent path is not asked:
+this release goes with the Signer, Keystore, Keycard and Token Lists releases that answer
+through `intents_module`.
 
 ## What this module cannot do
 
@@ -104,20 +115,22 @@ shows the same rows as calls, titled with the labels the backend gave them.
 ## Testing
 
 ```bash
-doctests/run_tables.sh          # test_apply.cpp, then the three view probes
+doctests/run_tables.sh          # test_apply.cpp and test_intents.cpp, then the three view probes
 python3 doctests/assert_ui.py   # the claims a source file can answer for
 nix run .#ui-tests              # tests/*.mjs in Basecamp
 ```
 
 `doctests/test_apply.cpp` runs every guard that decides whether a reply reaches the screen,
-and the request this view hands its backend. The swap rules themselves (the form, the
+and the request this view hands its backend; `test_intents.cpp`, what the backend makes of
+`intents_module`'s replies. The swap rules themselves (the form, the
 sender's request, the purpose, the grouping of history) are the backend's, tested there.
 `doctests/probe_swap.qml` and `probe_intents.qml` stand the view up under an offscreen Qt with
 a fabricated backend and assert what it **says**: every state of the swap button, the quote rows, the review, the
-signer hand-off and each of its answers.
+asks it hands its backend and each of their answers.
 
 `nix run .#ui-tests` runs `tests/*.mjs` in Basecamp: the backend as a core module
-(`backend-module.mjs`).
+(`backend-module.mjs`) and the asks through `intents_module` (`intents.mjs`, with a provider app,
+`tests/fixtures/intents-provider`, installed beside this one).
 
 `doctests/uniswap-ui-e2e.test.yaml` builds the plugin, the backend and the reusable modules
 under it, stands it up in Basecamp's standalone mode (`--module`), and drives the three sections over the QML
