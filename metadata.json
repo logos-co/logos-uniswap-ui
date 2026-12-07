@@ -8,6 +8,7 @@
   "description": "Swap EVM assets on Uniswap. A view over uniswap_backend, which composes the reusable EVM modules.",
   "author": "Logos Core Team",
   "main": "uniswap_ui_plugin",
+  "backend": "module",
   "icon": "src/icons/uniswap.png",
   "view": "qml/UniswapView.qml",
   "dependencies": [

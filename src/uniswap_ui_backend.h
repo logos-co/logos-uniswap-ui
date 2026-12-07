@@ -9,7 +9,7 @@
 #include "uniswap_ui_guard.h"
 #include "uniswap_ui_scope.h"
 #include "rep_uniswap_ui_source.h"
-#include "logos_ui_plugin_context.h"
+#include "logos_module_context.h"
 
 // The Uniswap app's backend.
 //
@@ -23,7 +23,7 @@
 // deciding whether a reply is rendered is executed by doctests/test_apply.cpp rather than
 // described by a grep over this file.
 class UniswapUiBackend : public UniswapUiSimpleSource,
-                         public LogosUiPluginContext
+                         public LogosModuleContext
 {
 public:
     UniswapUiBackend();
