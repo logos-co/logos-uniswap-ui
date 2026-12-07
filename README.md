@@ -47,8 +47,17 @@ means no signer will show the swap, which is withdrawn (unless its broadcast is 
 claimed: then the poll says how it ends); after `timeout` the Signer showed it, and it stays
 approvable there. A newer request withdraws the one it replaces, a request
 `intents_module` held when it restarted ends as `failed`, and closing the app withdraws every
-request still open, one still on its way once `intents_module` takes it, and waits for those
-withdrawals. From the moment the app starts closing nothing new starts, even once it has closed:
+request still open, one still on its way once `intents_module` takes it. A swap nothing will
+follow (one made after its submit was given up on, and, as the app closes, the one waiting on a
+signer and one a submit still on its way makes) has its status read first: a person may have
+approved it, and that read broadcasts it. It is withdrawn only if the read says it still awaits approval.
+Anything else, a refused withdrawal or no reply leaves it unresolved, logged as a warning with its
+request id and why, never as withdrawn. The sender's cancel doesn't check the approval itself, so
+one landing between the read and the withdrawal is still undone
+([logos-evm-tx-sender-module#17](https://github.com/logos-co/logos-evm-tx-sender-module/issues/17)).
+The unload waits for all of it, but 8 s at most (the host waits 10 s), and every call it makes
+has the time left as its budget; whatever is still out then is logged as unresolved. From the
+moment the app starts closing nothing new starts but this, and nothing at all once it has closed:
 the polls stop, and no event, retry, reply or slot reads, quotes, submits or asks. A `wallets.unlock` that times out or fails may have unlocked the wallets
 all the same: the backend reads them again, and the view says it isn't known. A read of an
 answer that gets no reply is made again, up to three reads. The view says what happened in its
@@ -139,12 +148,15 @@ doctests/run_tables.sh          # test_apply.cpp and test_intents.cpp, then the 
 python3 doctests/assert_ui.py   # the claims a source file can answer for
 nix run .#ui-tests              # tests/*.mjs in Basecamp
 nix run .#ui-tests-swaps        # tests/swaps.mjs, against a stand-in uniswap_backend
-nix build .#checks.<system>.backend-tests   # tests/backend: nothing starts once the app closes
+nix build .#checks.<system>.backend-tests   # tests/backend: what closing the app starts, waits for and logs
 ```
 
 `tests/backend` builds the backend against fakes of the SDK the builder generates and closes
 the app with a network retry, the quote poll, events, a balances reply and an ask still open, and
-calls every slot after it.
+calls every slot after it. It also closes it with a swap waiting on a signer, a submit on its
+way and a swap made after its submit was given up on, answering each read and withdrawal as a
+signer that approved, rejected or did nothing would, or not at all, past the unload's deadline;
+and restarts `intents_module` during an unlock.
 
 `doctests/test_apply.cpp` runs every guard that decides whether a reply reaches the screen,
 and the request this view hands its backend; `test_intents.cpp`, what the backend makes of

@@ -2,6 +2,8 @@
 
 #include <functional>
 
+#include <QDeadlineTimer>
+#include <QHash>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -60,6 +62,10 @@ protected:
     LogosShutdown aboutToUnload() override;
 
 private:
+    // tests/backend reaches withdrawLateSwap() directly: a submit is given up on only once its
+    // claim lapses with no callback, which a fake can't make happen on time.
+    friend class UnloadTest;
+
     void publishSelection(const QString &account, const QString &networkJson);
     ScopedState scopeSnapshot() const;
     /// The ONLY writer of a scoped property.
@@ -91,8 +97,21 @@ private:
     void refreshSoon();
     void surfaceSwapError(const QString &error);
     /// A swap the backend made for a submit whose answer was given up on, after a newer submit
-    /// took over: nothing follows it, so it is withdrawn.
+    /// took over: nothing follows it, so it is closed (closeSwap).
     void withdrawLateSwap(const QString &requestId);
+    /// A swap nothing will follow. Its status is read first: a person may have approved it, and
+    /// that read broadcasts it. It is withdrawn only if the read says it still awaits approval.
+    /// Anything else is logged as unresolved. `why` names it in the log.
+    void closeSwap(const QString &requestId, const QString &why);
+    void closeSwapRead(const QString &requestId, const QString &reply);
+    void closeSwapWithdrawn(const QString &requestId, const QString &reply);
+    void swapUnresolved(const QString &requestId, const QString &why, const QString &reason) const;
+    /// A swap() reply that came while the app closes: the swap it made, if any, is closed.
+    void submitAnsweredAtUnload(bool callOk, const QString &reply, const QString &callError);
+    /// A call's budget: the unload's time left while the app closes, else `budgetMs`.
+    int timeLeftMs(int budgetMs) const;
+    /// The unload's deadline: what is still out is logged, and the unload ends.
+    void unloadDeadlineReached();
 
     using Publish = std::function<void(const QJsonObject &state)>;
     // Ask intents_module for `intent` as `ask`'s newest request, publishing each step; a
@@ -148,8 +167,19 @@ private:
     /// request() calls whose reply hasn't come, and withdrawals sent while closing, not answered yet.
     int m_requesting = 0;
     int m_withdrawing = 0;
+    /// swap() calls whose reply hasn't come: each may have made a swap.
+    int m_submitsOut = 0;
+    /// closeSwap()'s status reads and withdrawals not answered yet, and the swaps they are for.
+    int m_closingCalls = 0;
+    struct Closing {
+        QString why;   ///< what the swap is, for the log
+        QString step;  ///< what it waits for
+    };
+    QHash<QString, Closing> m_closingSwaps;
     bool m_unloading = false;    ///< aboutToUnload() ran: nothing new starts, and it stays so
     bool m_unloadWaits = false;  ///< it returned Asynchronous and unloadFinished() hasn't run
+    bool m_unloadDone = false;   ///< unloadFinished() ran, or Synchronous was returned: no call starts
+    QDeadlineTimer m_unloadDeadline;
 
     IntentAsk m_handoffAsk;
     IntentAsk m_unlockAsk;

@@ -83,7 +83,8 @@ check("...and publishScope writes all twelve", sorted(set(inside)), sorted({
 
 print("0c. every module call is bounded")
 async_calls = re.findall(r"AsyncResult\(", CPP)
-timeouts = re.findall(r"Timeout\(k(?:(?:Call|SwapCall)BudgetMs|IntentCallMs|UnloadCallMs)\)", CPP)
+# A call the unload makes is budgeted from the time it has left: timeLeftMs(budget).
+timeouts = re.findall(r"Timeout\((?:timeLeftMs\()?k(?:(?:Call|SwapCall)BudgetMs|IntentCallMs)\)?\)", CPP)
 check("every AsyncResult call carries a budget", len(async_calls), len(timeouts))
 check("...and there are calls to bound", len(async_calls) >= 8)
 check("a quote and a swap wait for the backend's whole allowance",
