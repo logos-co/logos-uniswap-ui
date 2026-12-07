@@ -16,6 +16,15 @@ sheet: **Fee** (the tiers, the network fee and the sender's figures, the overrid
 transactions it took. **Settings**: slippage and deadline, and the two hand-offs to the apps
 that manage accounts and token lists.
 
+The layout is the design system's, down to a phone: in a 390 px window the app gets about
+290 px beside Basecamp's sidebar, and every screen is one column there. The account picker
+and the network chip move under the title, the two cards and the quote rows wrap their
+values rather than cut them, the slippage figure goes under its two choices, and "Review
+swap" takes the line under its reason. Every sheet (Network, Fee, Max slippage, the token
+picker, the review, the waiting and outcome dialogs) is a `LogosDialog`, a sheet across the
+bottom of a phone-wide view and centred beside a wide one, and the account picker is a
+`LogosComboBox`, a sheet in a phone-wide window.
+
 ## Backend and intents
 
 The backend runs as the core module `uniswap_ui_backend` (`"backend": "module"`), not in
@@ -126,7 +135,7 @@ shows the same rows as calls, titled with the labels the backend gave them.
 ## Testing
 
 ```bash
-doctests/run_tables.sh          # test_apply.cpp and test_intents.cpp, then the three view probes
+doctests/run_tables.sh          # test_apply.cpp and test_intents.cpp, then the four view probes
 python3 doctests/assert_ui.py   # the claims a source file can answer for
 nix run .#ui-tests              # tests/*.mjs in Basecamp
 nix run .#ui-tests-swaps        # tests/swaps.mjs, against a stand-in uniswap_backend
@@ -143,11 +152,14 @@ and the request this view hands its backend; `test_intents.cpp`, what the backen
 sender's request, the purpose, the grouping of history) are the backend's, tested there.
 `doctests/probe_swap.qml` and `probe_intents.qml` stand the view up under an offscreen Qt with
 a fabricated backend and assert what it **says**: every state of the swap button, the quote rows, the review, the
-asks it hands its backend and each of their answers.
+asks it hands its backend and each of their answers. `probe_narrow_width.qml` loads the view at 290 px and
+checks that every screen fits, every dialog is a bottom sheet and the account picker is one in
+a phone-wide window, and that none is at 1180 px.
 
 `nix run .#ui-tests` runs `tests/*.mjs` in Basecamp: the backend as a core module
-(`backend-module.mjs`) and the asks through `intents_module` (`intents.mjs`, with a provider app,
-`tests/fixtures/intents-provider`, installed beside this one).
+(`backend-module.mjs`), the asks through `intents_module` (`intents.mjs`, with a provider app,
+`tests/fixtures/intents-provider`, installed beside this one) and the narrow width
+(`narrow-width.mjs`).
 
 `nix run .#ui-tests-swaps` runs `tests/swaps.mjs` against a stand-in `uniswap_backend`
 (`tests/fixtures/standin-backend`: its contract, one network and one account, and swaps that

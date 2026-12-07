@@ -1,4 +1,5 @@
 import QtQuick 2.15
+import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 import Logos.Controls
 import Logos.Theme
@@ -7,7 +8,8 @@ import "fees.js" as Fees
 // The last screen before the signer: the app's own rows first, then what every send shares,
 // the fee ceiling, the nonce and any replacement, and each transaction to approve. The parts a
 // test finds are named `prefix` + Fee, FeeError, Nonce, Replaces, Call_<i>, CallData_<i>,
-// Note, Error, Cancel and Confirm.
+// Note, Error, Cancel and Confirm. While `busy` the app's call decides how the review ends:
+// Cancel is off, and Escape, a press outside or a drag down don't close it.
 LogosDialog {
     id: review
     property string prefix: "review"
@@ -37,9 +39,11 @@ LogosDialog {
     readonly property var nonces: Fees.nonces(q, Math.max(1, callList.length))
 
     anchors.centerIn: parent
-    width: 460
+    preferredWidth: 460
+    closePolicy: busy ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
-    contentItem: ColumnLayout {
+    // The dialog's body, which scrolls when the review is taller than a phone's sheet.
+    body: ColumnLayout {
         spacing: Theme.spacing.small
 
         Repeater {
@@ -137,6 +141,7 @@ LogosDialog {
             LogosButton {
                 objectName: review.prefix + "Cancel"
                 text: review.cancelText
+                enabled: !review.busy
                 onClicked: review.cancelled()
             }
             Item { Layout.fillWidth: true }

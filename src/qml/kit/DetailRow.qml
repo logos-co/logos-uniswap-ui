@@ -3,7 +3,8 @@ import QtQuick.Layouts 1.15
 import Logos.Controls
 import Logos.Theme
 
-// A label and its value on one line, the value right-aligned.
+// A label and its value on one line, the value right-aligned. In a narrow row the value wraps
+// under itself, a long word (an address, a hash) anywhere, rather than pass the row's edge.
 RowLayout {
     id: row
     property string label: ""
@@ -19,15 +20,16 @@ RowLayout {
         textFormat: Text.PlainText
         color: Theme.palette.textSecondary
         font.pixelSize: Theme.typography.secondaryText
+        wrapMode: Text.WordWrap
         Layout.preferredWidth: 132
     }
-    Item { Layout.fillWidth: true }
     LogosText {
         textFormat: Text.PlainText
         text: row.value
         color: row.valueColor
         font.family: row.mono ? Theme.typography.mono : Theme.typography.publicSans
         horizontalAlignment: Text.AlignRight
-        elide: Text.ElideRight
+        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+        Layout.fillWidth: true
     }
 }

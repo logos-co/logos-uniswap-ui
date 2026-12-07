@@ -2,9 +2,10 @@ name: CI
 
 # The offline half of this view's suite — the half that needs no app.
 #
-# What runs: the C++ tables over the pure headers in src/, the two QML
-# probes that load the real view against a fabricated backend, and the source
-# assertions in assert_ui.py.
+# What runs: the C++ tables over the pure headers in src/, the QML probes that
+# load the real view against a fabricated backend (one of them at a phone's
+# width), the source assertions in assert_ui.py, and qmllint against the design
+# system of the oldest and the newest Basecamp the view supports.
 #
 # The two halves below use different Qt builds on purpose. The tables COMPILE, so
 # they take the distro's Qt and the distro's g++: linking a nix-built libQt6Core
@@ -130,16 +131,76 @@ jobs:
           if grep -q "SKIP" /tmp/tables.log; then
             echo "::error::the view probes skipped instead of running"; exit 1
           fi
-          for p in probe_swap probe_intents probe_accounts; do
+          for p in probe_swap probe_intents probe_accounts probe_narrow_width; do
             grep -q -- "--- $p.qml" /tmp/tables.log \
               || { echo "::error::probe never ran: $p"; exit 1; }
           done
-          # Two tables and three probes each sign off with one RESULT line, and a
+          # Two tables and four probes each sign off with one RESULT line, and a
           # probe that reaches its last phase is the only thing that prints one.
           n=$(grep -c "RESULT: ALL PASS" /tmp/tables.log)
-          echo "sections that reported: $n"; [ "$n" -ge 5 ]
+          echo "sections that reported: $n"; [ "$n" -ge 6 ]
           n=$(grep -c "  PASS  " /tmp/tables.log)
-          echo "assertions: $n"; [ "$n" -ge 198 ]
+          echo "assertions: $n"; [ "$n" -ge 245 ]
+
+  qml:
+    name: qmllint (design system ${{ matrix.ds }})
+    environment: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && 'public-cache' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Basecamp master's, and Basecamp 0.4.0's, the oldest Basecamp the view supports.
+        ds: [basecamp-master, b632215a4d0574bbe98ce901d423709daf1de404]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The design system is static-linked into the host, so the builder has no input for it;
+      # its source is what qmllint resolves Logos.* against, at the revision each Basecamp ships.
+      - name: Find the design-system revision
+        id: ds
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev=${{ matrix.ds }}
+          if [ "$rev" = basecamp-master ]; then
+            rev=$(curl -fsSL https://raw.githubusercontent.com/logos-co/logos-basecamp/master/flake.lock \
+                  | jq -r '.nodes as $n | $n[$n[.root].inputs["logos-design-system"]].locked.rev')
+          fi
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no design-system revision ($rev)"; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: logos-co/logos-design-system
+          ref: ${{ steps.ds.outputs.rev }}
+          path: .design-system
+
+      - name: Install Nix and set up the shared cache
+        uses: logos-co/setup-nix-cache-action@v1
+        with:
+          attic-token-ci: ${{ secrets.ATTIC_TOKEN_CI }}
+          attic-token-public: ${{ secrets.ATTIC_TOKEN_PUBLIC }}
+          extra-nix-config: |
+            extra-substituters = https://logos-co.cachix.org
+            extra-trusted-public-keys = logos-co.cachix.org-1:12K8609ho1pCt0erUQrOrs/KmOuhWq/EhVwhzQRb35E=
+
+      - name: Find the logos-nix revision the builder pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix=$(jq -r '.nodes as $n | ($n[.root].inputs["logos-module-builder"]) as $b
+                       | $n[$n[$b].inputs["logos-nix"]].locked.rev' flake.lock)
+          [[ "$nix" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no logos-nix pin in flake.lock ($nix)"; exit 1; }
+          echo "QT=github:logos-co/logos-nix/$nix" >> "$GITHUB_ENV"
+
+      # The view and the tx-kit copy. src/qml/accountkit is logos-account-kit's, linted there.
+      - name: qmllint, no warnings
+        run: |
+          nix shell "$QT#qt6.qtdeclarative" -c bash -c '
+            QTQML=$(dirname $(dirname $(readlink -f $(command -v qmllint))))/lib/qt-6/qml
+            qmllint --max-warnings 0 --unqualified info -I src/qml -I .design-system/src/qml -I "$QTQML" \
+                    src/qml/*.qml src/qml/kit/*.qml'
+
 
   kit:
     name: src/qml/kit is logos-evm-tx-kit as pinned

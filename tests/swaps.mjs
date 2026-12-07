@@ -240,6 +240,7 @@ test("swaps: a submit with no answer is not known, never 'nothing was sent'; the
   await app.waitFor(async () => {
     if (await view(app, "root.backend.swapSubmitting") !== true) throw new Error("not submitting");
   }, { timeout: 10000, interval: 250, description: "the backend submitting" });
+  if (await evalOn(app, "reviewCancel", "enabled") !== false) throw new Error("Back is on while the swap is handed over");
   await view(app, "reviewDialog.cancelled()");
   await pause(500);
   if (await view(app, "reviewDialog.visible") !== true) throw new Error("Back closed the review while the swap was handed over");
