@@ -15,6 +15,13 @@ constexpr int kSendPollMs = 1500;
 constexpr int kPendingPollMs = 5000;
 constexpr int kVerifiedPollMs = 5000;
 constexpr int kMaxSilentPolls = 3;
+const QString kIntentsModule = QStringLiteral("intents_module");
+constexpr int kIntentCallMs = 10000;
+// A result() read that got no reply is made again after this.
+constexpr int kResultRetryMs = 1000;
+// A withdrawal sent as the app closes: the unload doesn't wait longer than this.
+constexpr int kUnloadCallMs = 2000;
+
 // One mainnet block. A quote re-priced faster than the chain moves learns nothing new.
 constexpr int kQuotePollMs = 12000;
 // Rows per page of the catalogue. The rest follows as the picker scrolls; nothing is cut.
@@ -191,7 +198,7 @@ void UniswapUiBackend::applyVerifiedProxy(const QString &verdictJson)
     const VerdictApplied v = applyVerdict(s, verdictJson, m_vpSilent, kMaxSilentPolls);
     m_vpSilent = v.silent;
     publishScope(s);
-    if (!v.poll)
+    if (!v.poll || m_unloading)
         m_vpPoll.stop();
     else if (!m_vpPoll.isActive())
         m_vpPoll.start();
@@ -235,8 +242,203 @@ void UniswapUiBackend::onContextReady()
         if (address.isEmpty() || address.compare(selectedAccount(), Qt::CaseInsensitive) == 0)
             QTimer::singleShot(0, this, [this] { loadBalancesAndSwaps(); });
     });
+    // A request of this app's was answered: pull the answer, on a clean stack.
+    modules().bind_intents(kIntentsModule).onSettled([this](const QString &handle) {
+        QTimer::singleShot(0, this, [this, handle] {
+            if (handle == m_handoffAsk.handle)
+                fetchIntentResult(m_handoffAsk, handle,
+                                  [this](const QJsonObject &s) { setHandoffJson(toJson(s)); });
+            else if (handle == m_unlockAsk.handle)
+                fetchIntentResult(m_unlockAsk, handle, [this](const QJsonObject &s) { publishUnlock(s); });
+            else if (handle == m_approvalAsk.handle)
+                fetchIntentResult(m_approvalAsk, handle,
+                                  [this](const QJsonObject &s) { publishApprovalAsk(s); });
+        });
+    });
+    // Armed again: intents_module started over, and nothing it held settles.
+    modules().bind_intents(kIntentsModule).onSubscriptionStatus([this](logos::SubStatus status, std::uint64_t generation) {
+        if (status == logos::SubStatus::Armed && generation > 1)
+            QTimer::singleShot(0, this, [this] { intentsRestarted(); });
+    });
 
     refresh();
+}
+
+// ── asking other apps, through intents_module ──────────────────────────────────────────
+
+void UniswapUiBackend::askThrough(IntentAsk &ask, const QString &intent, const QJsonObject &params,
+                                  const QJsonObject &opened, const Publish &publish)
+{
+    withdraw(ask.begin(opened));
+    publish(ask.state(QStringLiteral("asking")));
+    if (!isContextReady() || m_unloading) {
+        publish(ask.state(QStringLiteral("error"), QStringLiteral("failed")));
+        return;
+    }
+    const int n = ask.number;
+    ++m_requesting;
+    modules().bind_intents(kIntentsModule).requestAsyncResult(intent, toJson(params),
+        [this, &ask, n, publish](logos::AsyncResult<QString> reply) {
+            --m_requesting;
+            IntentAsk::Open stale;
+            const QJsonObject s = ask.requested(n, reply.ok(), parseObject(reply.value), &stale);
+            // Replaced meanwhile, or the app closing: what intents_module took is withdrawn.
+            withdraw(stale);
+            finishUnload();
+            if (s.isEmpty())
+                return;
+            publish(s);
+            // It may have settled before this reply.
+            if (s.value(QStringLiteral("state")).toString() == QLatin1String("waiting"))
+                fetchIntentResult(ask, ask.handle, publish);
+        },
+        Timeout(kIntentCallMs));
+}
+
+void UniswapUiBackend::fetchIntentResult(IntentAsk &ask, const QString &handle, const Publish &publish)
+{
+    if (handle.isEmpty() || handle != ask.handle || !isContextReady())
+        return;
+    modules().bind_intents(kIntentsModule).resultAsyncResult(handle, ask.receipt,
+        [this, &ask, handle, publish](logos::AsyncResult<QString> reply) {
+            bool again = false;
+            const QJsonObject s = ask.resulted(handle, reply.ok(), parseObject(reply.value), &again);
+            if (again) {
+                qInfo().noquote() << "uniswap_ui: intents_module did not answer the result of" << handle << "; reading it again";
+                QTimer::singleShot(kResultRetryMs, this, [this, &ask, handle, publish] {
+                    fetchIntentResult(ask, handle, publish);
+                });
+                return;
+            }
+            if (!s.isEmpty())
+                publish(s);
+        },
+        Timeout(kIntentCallMs));
+}
+
+void UniswapUiBackend::withdraw(const IntentAsk::Open &open)
+{
+    if (open.handle.isEmpty() || !isContextReady())
+        return;
+    // While the app closes, the unload waits for intents_module to take each withdrawal.
+    if (m_unloading) {
+        ++m_withdrawing;
+        modules().bind_intents(kIntentsModule).cancelAsyncResult(open.handle, open.receipt,
+            [this](logos::AsyncResult<QString>) {
+                --m_withdrawing;
+                finishUnload();
+            },
+            Timeout(kUnloadCallMs));
+        return;
+    }
+    modules().bind_intents(kIntentsModule).cancelAsyncResult(open.handle, open.receipt,
+        [](logos::AsyncResult<QString>) {}, Timeout(kIntentCallMs));
+}
+
+LogosShutdown UniswapUiBackend::aboutToUnload()
+{
+    // The asks still open are withdrawn: nobody is left here to hear their answers. One whose
+    // request() call is still on its way is withdrawn when its reply brings the handle, within that
+    // call's budget. The unload waits for all of it. The provider isn't told: what it shows stays up.
+    // From here on nothing new starts: the polls stop, and the slots, the events and the
+    // replies' continuations call no module, even once the unload is done.
+    m_unloading = true;
+    for (QTimer *poll : {&m_sendPoll, &m_pendingPoll, &m_vpPoll, &m_quotePoll})
+        poll->stop();
+    for (IntentAsk *ask : {&m_handoffAsk, &m_unlockAsk, &m_approvalAsk})
+        withdraw(ask->drop());
+    m_unloadWaits = m_requesting > 0 || m_withdrawing > 0;
+    if (m_unloadWaits) {
+        qInfo().noquote() << "uniswap_ui: closing once intents_module has answered" << m_requesting
+                          << "request(s) on their way and" << m_withdrawing << "withdrawal(s)";
+        return LogosShutdown::Asynchronous;
+    }
+    return LogosShutdown::Synchronous;
+}
+
+// unloadFinished() runs once, after the last reply.
+void UniswapUiBackend::finishUnload()
+{
+    if (!m_unloadWaits || m_requesting > 0 || m_withdrawing > 0)
+        return;
+    m_unloadWaits = false;
+    unloadFinished();
+}
+
+void UniswapUiBackend::askManageAccounts()
+{
+    const QString intent = QStringLiteral("evm.accounts.manage");
+    askThrough(m_handoffAsk, intent, QJsonObject(), QJsonObject{{QStringLiteral("intent"), intent}},
+               [this](const QJsonObject &s) { setHandoffJson(toJson(s)); });
+}
+
+void UniswapUiBackend::askConfigureTokenLists()
+{
+    const QString intent = QStringLiteral("evm.token_lists.configure");
+    askThrough(m_handoffAsk, intent, QJsonObject(), QJsonObject{{QStringLiteral("intent"), intent}},
+               [this](const QJsonObject &s) { setHandoffJson(toJson(s)); });
+}
+
+void UniswapUiBackend::askUnlockWallets(QString paramsJson)
+{
+    askThrough(m_unlockAsk, QStringLiteral("wallets.unlock"), parseObject(paramsJson), QJsonObject(),
+               [this](const QJsonObject &s) { publishUnlock(s); });
+}
+
+void UniswapUiBackend::publishUnlock(const QJsonObject &s)
+{
+    setUnlockJson(toJson(s));
+    // Unlocked, or not known (`timeout`, `failed`: the Signer may have unlocked them all the
+    // same): the wallets are read again.
+    const QString state = s.value(QStringLiteral("state")).toString();
+    const QString error = s.value(QStringLiteral("error")).toString();
+    if (state == QLatin1String("ok")
+        || (state == QLatin1String("error")
+            && (error == QLatin1String("timeout") || error == QLatin1String("failed")))) {
+        qInfo().noquote() << "uniswap_ui: wallets.unlock ended" << (state == QLatin1String("ok") ? state : error)
+                          << "; reading the wallets again";
+        refresh();
+    }
+}
+
+void UniswapUiBackend::setApprovalHandle(const QString &handle)
+{
+    if (handle == pendingApprovalHandle())
+        return;
+    // The signer asked about the previous swap has nothing left to approve.
+    if (!pendingApprovalHandle().isEmpty())
+        withdraw(m_approvalAsk.drop());
+    setPendingApprovalHandle(handle);
+    if (handle.isEmpty())
+        return;
+    askThrough(m_approvalAsk, QStringLiteral("evm.signing.approve"),
+               QJsonObject{{QStringLiteral("handle"), handle}},
+               QJsonObject{{QStringLiteral("handle"), handle}},
+               [this](const QJsonObject &s) { publishApprovalAsk(s); });
+}
+
+void UniswapUiBackend::publishApprovalAsk(const QJsonObject &state)
+{
+    // Published first: the view reads it against the swap still waiting. Only the pending
+    // swap's ask publishes: setApprovalHandle drops the ask whenever the handle moves.
+    setApprovalAskJson(toJson(state));
+    if (state.value(QStringLiteral("state")).toString() == QLatin1String("error")
+        && intentPathIsClosed(state.value(QStringLiteral("error")).toString()))
+        cancelSwap();
+}
+
+void UniswapUiBackend::intentsRestarted()
+{
+    qInfo() << "uniswap_ui: intents_module started over; its requests are gone";
+    const QJsonObject handoff = m_handoffAsk.restarted();
+    if (!handoff.isEmpty())
+        setHandoffJson(toJson(handoff));
+    const QJsonObject unlock = m_unlockAsk.restarted();
+    if (!unlock.isEmpty())
+        setUnlockJson(toJson(unlock));
+    const QJsonObject approval = m_approvalAsk.restarted();
+    if (!approval.isEmpty())
+        publishApprovalAsk(approval);
 }
 
 void UniswapUiBackend::loadNetwork()
@@ -305,6 +507,8 @@ void UniswapUiBackend::loadAccounts()
 
 void UniswapUiBackend::loadBalancesAndSwaps()
 {
+    if (m_unloading)
+        return;
     if (selectedAccount().isEmpty()) {
         ScopedState s = scopeSnapshot();
         applyNoAccount(s);
@@ -331,6 +535,10 @@ void UniswapUiBackend::loadBalancesAndSwaps()
                 if (!a.error.isEmpty())
                     setLastError(a.error);
             }
+            if (m_unloading) {  // the swaps aren't read: the app is closing
+                m_dataLane.release(slot);
+                return;
+            }
             modules().uniswap_backend.swapsAsyncResult(who, chainId,
                 [this, gen, slot](logos::AsyncResult<QString> hist) {
                     m_dataLane.release(slot);
@@ -352,7 +560,7 @@ void UniswapUiBackend::loadBalancesAndSwaps()
 
 void UniswapUiBackend::setSweep(bool due)
 {
-    if (!due)
+    if (!due || m_unloading)
         m_pendingPoll.stop();
     else if (!m_pendingPoll.isActive())
         m_pendingPoll.start();
@@ -361,6 +569,8 @@ void UniswapUiBackend::setSweep(bool due)
 
 void UniswapUiBackend::loadFeeTiers()
 {
+    if (m_unloading)
+        return;
     quint64 slot = 0;
     if (!beginClaim(m_feesInFlight, &slot, [this](bool on) { setFeeTiersLoading(on); }))
         return;
@@ -380,6 +590,9 @@ void UniswapUiBackend::loadFeeTiers()
 
 void UniswapUiBackend::refresh()
 {
+    // Also loadNetwork's retry and the events' refreshes: nothing is read once the app closes.
+    if (m_unloading)
+        return;
     if (m_inFlight) {
         m_refreshAgain = true;
         return;
@@ -442,6 +655,8 @@ void UniswapUiBackend::loadMoreCatalogue()
 
 void UniswapUiBackend::runCatalogueSearch()
 {
+    if (m_unloading)
+        return;
     quint64 slot = 0;
     if (!beginLane(m_catalogueLane, &slot))
         return;
@@ -480,6 +695,8 @@ void UniswapUiBackend::quote(QString requestJson)
 
 void UniswapUiBackend::runQuote(const QString &requestJson, bool interactive)
 {
+    if (m_unloading)
+        return;
     if (requestJson != m_quoteRequest)
         ++m_quoteGen;
     m_quoteRequest = requestJson;
@@ -534,7 +751,7 @@ void UniswapUiBackend::setQuoteAutoRefresh(bool on)
     }
     s.swapError.clear();
     publishScope(s);
-    if (!m_quotePoll.isActive())
+    if (!m_quotePoll.isActive() && !m_unloading)
         m_quotePoll.start();
 }
 
@@ -566,46 +783,95 @@ void UniswapUiBackend::setSettings(QString settingsJson)
 
 void UniswapUiBackend::submitSwap(QString requestJson)
 {
-    ScopedState s = scopeSnapshot();
-    s.swapError.clear();
-    publishScope(s);
+    // One swap at a time, guarded here: the view's copy of what is pending lags, so a second
+    // submit can arrive after the first was taken. It would start a second swap, and the first
+    // would wait in the Signer with nothing following it. Refused untouched: the state is the
+    // first submit's.
+    if (m_unloading)
+        return;
+    if (m_submitting || !pendingRequestId().isEmpty()) {
+        qInfo() << "uniswap_ui: a submit while another swap is"
+                << (m_submitting ? "being handed over" : "waiting on a signer") << "was refused";
+        return;
+    }
     quint64 slot = 0;
     if (!beginClaim(m_submitInFlight, &slot, [this](bool on) {
-            // The claim lapsing with the submit still open is a submit nobody answered, and
-            // the view is waiting on either a request id or an error.
+            // The claim lapsing with the submit still open: no answer came. The backend may
+            // have made the swap, so it is reported as not known, never as not made.
             if (!on && m_submitting) {
                 m_submitting = false;
-                surfaceSwapError(QStringLiteral("the swap was not submitted: no answer"));
+                qInfo() << "uniswap_ui: a submit got no answer from uniswap_backend; whether the swap was made is not known";
+                setSwapSubmitUnknown(true);
+                setSwapSubmitting(false);
             }
         }, kSwapClaimBudgetMs))
         return;
+    ScopedState s = scopeSnapshot();
+    s.swapError.clear();
+    publishScope(s);
     m_submitting = true;
+    setSwapSubmitUnknown(false);
+    setSwapSubmitting(true);
     const quint64 gen = m_dataGen;
     // The backend builds the swap afresh (the figures on screen may be a block old, and the
     // minimum and the deadline are set from this build) and asks the sender to make it.
     modules().uniswap_backend.swapAsyncResult(withChain(requestJson, shown().chainId),
         [this, gen, slot](logos::AsyncResult<QString> sent) {
+            const bool current = m_submitInFlight.isCurrent(slot);
             m_submitInFlight.release(slot);
+            if (!current) {
+                // Given up on, and a newer submit has taken over since.
+                if (sent.ok() && replyOk(sent.value))
+                    withdrawLateSwap(parseObject(sent.value).value(QStringLiteral("requestId")).toString());
+                return;
+            }
             m_submitting = false;
-            if (!m_submitInFlight.isCurrent(slot))
+            if (!sent.ok()) {
+                // The call failed or timed out, which says nothing about whether the backend
+                // made the swap.
+                qInfo() << "uniswap_ui: a submit's call failed; whether the swap was made is not known";
+                setSwapSubmitUnknown(true);
+                setSwapSubmitting(false);
                 return;
+            }
+            // An answer, even a late one, settles what was not known.
+            setSwapSubmitUnknown(false);
             ScopedState after = scopeSnapshot();
-            const SendApplied a = applySend(after,
-                sent.ok() ? sent.value : failure(QStringLiteral("the swap backend did not answer")),
-                selectionHeld(gen));
+            const SendApplied a = applySend(after, sent.value, selectionHeld(gen));
             publishScope(after);
-            if (!a.accepted)
-                return;
-            setLastSwapOutcomeJson(QString());
-            setPendingApprovalHandle(a.handle);
-            setPendingRequestId(a.requestId);
-            m_sendPoll.start();
+            if (a.accepted) {
+                setLastSwapOutcomeJson(QString());
+                setApprovalHandle(a.handle);
+                setPendingRequestId(a.requestId);
+                if (m_unloading)
+                    qInfo().noquote() << "uniswap_ui: closing, so swap" << a.requestId << "isn't followed";
+                else
+                    m_sendPoll.start();
+            }
+            // Last, so the view never sees the submit over before what it came to.
+            setSwapSubmitting(false);
         },
         Timeout(kSwapCallBudgetMs));
 }
 
+void UniswapUiBackend::withdrawLateSwap(const QString &requestId)
+{
+    if (requestId.isEmpty())
+        return;
+    qInfo().noquote() << "uniswap_ui: swap" << requestId << "was made after its submit was given up on; withdrawing it";
+    // On a clean stack: this runs from a reply's callback.
+    QTimer::singleShot(0, this, [this, requestId] {
+        const QString reply = modules().uniswap_backend.cancel_swap(requestId);
+        if (!replyOk(reply))
+            qInfo().noquote() << "uniswap_ui: swap" << requestId << "was not withdrawn:"
+                              << (reply.isEmpty() ? QStringLiteral("no answer") : replyError(reply));
+    });
+}
+
 void UniswapUiBackend::pollSwap()
 {
+    if (m_unloading)
+        return;
     if (pendingRequestId().isEmpty()) {
         m_sendPoll.stop();
         return;
@@ -631,7 +897,7 @@ void UniswapUiBackend::pollSwap()
                 return;
             if (failed(reply, QStringLiteral("swap"))) {
                 m_sendPoll.stop();
-                setPendingApprovalHandle(QString());
+                setApprovalHandle(QString());
                 setPendingRequestId(QString());
                 return;
             }
@@ -649,7 +915,7 @@ void UniswapUiBackend::pollSwap()
             // Published BEFORE the pending id clears, so the waiting dialog is never
             // replaced by nothing.
             setLastSwapOutcomeJson(toJson(outcome));
-            setPendingApprovalHandle(QString());
+            setApprovalHandle(QString());
             setPendingRequestId(QString());
             refresh();
             const QString reason = settled.value(QStringLiteral("reason")).toString();
@@ -661,12 +927,30 @@ void UniswapUiBackend::pollSwap()
 
 void UniswapUiBackend::cancelSwap()
 {
-    if (pendingRequestId().isEmpty())
+    if (m_unloading)
         return;
-    modules().uniswap_backend.cancel_swap(pendingRequestId());
+    const QString id = pendingRequestId();
+    if (id.isEmpty())
+        return;
+    // Refused once the broadcast is claimed: the swap may be on its way, and the poll says how
+    // it ends. Taken, the reply is the cancelled swap. `cancel_swap` is SYNC and dispatches
+    // queued events inline: a poll that settled this swap inside it stands.
+    const QString reply = modules().uniswap_backend.cancel_swap(id);
+    if (pendingRequestId() != id)
+        return;
+    const QJsonObject cancelled = parseObject(reply);
+    if (!replyOk(reply) || !cancelled.value(QStringLiteral("final")).toBool()) {
+        setLastError(QStringLiteral("cancel: %1").arg(
+            reply.isEmpty() ? QStringLiteral("the swap backend did not answer") : replyError(reply)));
+        return;
+    }
     m_sendPoll.stop();
-    setLastSwapOutcomeJson(QStringLiteral("{\"status\":\"cancelled\"}"));
-    setPendingApprovalHandle(QString());
+    QJsonObject outcome{{QStringLiteral("status"), cancelled.value(QStringLiteral("status")).toString()}};
+    const QString reason = cancelled.value(QStringLiteral("reason")).toString();
+    if (!reason.isEmpty())
+        outcome.insert(QStringLiteral("reason"), reason);
+    setLastSwapOutcomeJson(toJson(outcome));
+    setApprovalHandle(QString());
     setPendingRequestId(QString());
 }
 
@@ -680,6 +964,8 @@ void UniswapUiBackend::pollVerifiedProxy()
 
 void UniswapUiBackend::refreshVerifiedProxy()
 {
+    if (m_unloading)
+        return;
     quint64 slot = 0;
     if (!m_vpInFlight.take(kOneCallBudgetMs, &slot))
         return;

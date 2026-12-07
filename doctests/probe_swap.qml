@@ -89,6 +89,8 @@ Item {
         property bool catalogueLoading: false
         property bool feeTiersLoading: false
         property bool swapPolling: false
+        property bool swapSubmitting: false
+        property bool swapSubmitUnknown: false
         property string activeNetworkJson: JSON.stringify({ chainId: 11155111, name: "Sepolia", nativeSymbol: "ETH", testnet: true })
         property string networksJson: "[]"
         property string verifiedProxyJson: JSON.stringify({ ok: true, chainId: 11155111, mode: "off" })
@@ -796,9 +798,33 @@ Item {
             review.confirmed()
             v.submitTimedOut()
             check("a Confirm nobody answers does not hold the button", v.swapSubmitting, false)
-            check("...and the review says so", probe.inDialog("reviewDialog", "reviewError").text,
-                  "The swap did not answer. Nothing was sent; try again.")
+            check("...and the review says the swap may have been made, not that nothing was sent",
+                  probe.inDialog("reviewDialog", "reviewError").text,
+                  "No answer came about this swap, so it may have been made. Check Activity and the Signer app before trying again.")
             review.close()
+
+            console.log("")
+            console.log("while a swap is handed over, the backend decides how its review ends")
+            review.open()
+            review.confirmed()
+            review.cancelled()
+            check("Back does nothing between the click and the backend's answer", review.visible, true)
+            check("...nor do Escape, a press outside or a drag down", review.closePolicy, 0)  // Popup.NoAutoClose
+            v.swapSubmitting = false
+            fake.swapSubmitting = true
+            review.cancelled()
+            check("...nor while the backend says it is submitting", review.visible, true)
+            check("...and Confirm stays off", probe.inDialog("reviewDialog", "reviewConfirm").enabled, false)
+            fake.swapSubmitUnknown = true
+            fake.swapSubmitting = false
+            check("an answer given up on is not known, with where to look", probe.inDialog("reviewDialog", "reviewError").text,
+                  v.submitUnknownText)
+            check("...and the review can be put away again", review.closePolicy !== 0, true)
+            review.cancelled()
+            check("...by Back", review.visible, false)
+            check("the page keeps saying it", probe.node("swapErrorLabel").text, v.submitUnknownText)
+            fake.swapSubmitUnknown = false
+            check("...until the next submit", probe.node("swapErrorLabel").visible, false)
 
             console.log("")
             console.log("the Activity tab shows this app's bundles, one card per swap")

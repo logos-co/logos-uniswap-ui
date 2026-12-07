@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -7,6 +9,7 @@
 
 #include "uniswap_ui_apply.h"
 #include "uniswap_ui_guard.h"
+#include "uniswap_ui_intents.h"
 #include "uniswap_ui_scope.h"
 #include "rep_uniswap_ui_source.h"
 #include "logos_module_context.h"
@@ -41,6 +44,9 @@ public:
     void cancelSwap() override;
     void refreshSwaps() override;
     void refreshPending() override;
+    void askManageAccounts() override;
+    void askConfigureTokenLists() override;
+    void askUnlockWallets(QString paramsJson) override;
 
     /// The two halves of the selection, overridden onto publishSelection() below, so a
     /// handler that publishes an account or a network gets the withdrawal whether it asked
@@ -50,6 +56,8 @@ public:
 
 protected:
     void onContextReady() override;
+    /// The app is closing: its asks still open are withdrawn first.
+    LogosShutdown aboutToUnload() override;
 
 private:
     void publishSelection(const QString &account, const QString &networkJson);
@@ -82,6 +90,28 @@ private:
     bool failed(const QString &reply, const QString &context);
     void refreshSoon();
     void surfaceSwapError(const QString &error);
+    /// A swap the backend made for a submit whose answer was given up on, after a newer submit
+    /// took over: nothing follows it, so it is withdrawn.
+    void withdrawLateSwap(const QString &requestId);
+
+    using Publish = std::function<void(const QJsonObject &state)>;
+    // Ask intents_module for `intent` as `ask`'s newest request, publishing each step; a
+    // request it replaces is withdrawn. The answer comes as `settled` fires (onContextReady).
+    void askThrough(IntentAsk &ask, const QString &intent, const QJsonObject &params,
+                    const QJsonObject &opened, const Publish &publish);
+    void fetchIntentResult(IntentAsk &ask, const QString &handle, const Publish &publish);
+    /// Withdraw `open`, if it is a request.
+    void withdraw(const IntentAsk::Open &open);
+    /// The app closing: it is done once no request() reply or withdrawal is awaited.
+    void finishUnload();
+    /// The unlock ask's state, published; the wallets are read again when it may have unlocked them.
+    void publishUnlock(const QJsonObject &state);
+    // The swap waiting on a human, and the signer asked to look at it: every change of the
+    // approval handle goes through here.
+    void setApprovalHandle(const QString &handle);
+    void publishApprovalAsk(const QJsonObject &state);
+    // intents_module started over: the requests it held went with it.
+    void intentsRestarted();
 
     bool m_inFlight = false;
     bool m_networkRetry = false;
@@ -99,8 +129,11 @@ private:
     InFlight m_feesInFlight;
     /// One poll of the swap awaiting approval at a time: `send_status` IS the broadcast.
     InFlight m_pollInFlight;
-    /// One submit at a time. The button is disabled while it is held.
+    /// One submit at a time, guarded here and not by the view's button: the view's copy of
+    /// what is pending lags. The claim's ticket says which submit a reply answers.
     InFlight m_submitInFlight;
+    /// A submit whose answer is still awaited. Cleared by the answer or, with the outcome not
+    /// known, by the claim lapsing.
     bool m_submitting = false;
     bool m_quoteAgainInteractive = false;
     QString m_quoteRequest;
@@ -111,4 +144,14 @@ private:
     QJsonObject m_settings;
     quint64 m_dataGen = 0;
     quint64 m_quoteGen = 0;
+
+    /// request() calls whose reply hasn't come, and withdrawals sent while closing, not answered yet.
+    int m_requesting = 0;
+    int m_withdrawing = 0;
+    bool m_unloading = false;    ///< aboutToUnload() ran: nothing new starts, and it stays so
+    bool m_unloadWaits = false;  ///< it returned Asynchronous and unloadFinished() hasn't run
+
+    IntentAsk m_handoffAsk;
+    IntentAsk m_unlockAsk;
+    IntentAsk m_approvalAsk;
 };

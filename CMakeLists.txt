@@ -19,6 +19,7 @@ logos_module(
         src/uniswap_ui_backend.cpp
         src/uniswap_ui_apply.h
         src/uniswap_ui_guard.h
+        src/uniswap_ui_intents.h
         src/uniswap_ui_scope.h
     INCLUDE_DIRS
         src

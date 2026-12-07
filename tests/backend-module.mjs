@@ -4,6 +4,11 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+if (process.env.UNISWAP_UI_STANDIN) {
+  console.log("backend module: skipped against the stand-in backend (nix run .#ui-tests runs it)");
+  process.exit(0);
+}
+
 const root = process.env.LOGOS_QT_MCP || new URL("../result-mcp", import.meta.url).pathname;
 const { test, run } = await import(resolve(root, "test-framework/framework.mjs"));
 

@@ -41,6 +41,12 @@ Item {
     // From the click until the backend has either taken the swap or refused it. Both clear
     // it, or a refusal leaves the button dead with nothing on the page to revive it.
     property bool swapSubmitting: false
+    // Busy from the click (the backend's word reaches the view late) until the backend says
+    // the submit is over.
+    readonly property bool submitting: swapSubmitting || (ready && backend.swapSubmitting === true)
+    // The backend got no answer about the swap, so it may have been made. Never "failed".
+    readonly property string submitUnknownText:
+        "No answer came about this swap, so it may have been made. Check Activity and the Signer app before trying again."
     // ── one error, one place ─────────────────────────────────────────────────────
     // swapError stays set until the next success. The review keeps its own refusal, read as its
     // Confirm is answered, and shows it itself; the page's line shows only what the page did:
@@ -49,13 +55,17 @@ Item {
                                     || feeSheet.visible || slippageSheet.visible
     property string swapErrorSeen: ""
     onSheetUpChanged: root.swapErrorSeen = root.ready ? root.backend.swapError : ""
+    // A submit that got no answer stays said on the page until the next one, the review closed.
     readonly property string swapPageError:
-        !ready || sheetUp || root.backend.swapError === swapErrorSeen ? "" : Errors.human(root.backend.swapError)
+        !ready || sheetUp ? ""
+        : root.backend.swapSubmitUnknown === true && !root.swapPending ? root.submitUnknownText
+        : root.backend.swapError === swapErrorSeen ? "" : Errors.human(root.backend.swapError)
     // The wallet-wide read failure, under the header; held back while a sheet is up.
     readonly property string pageError: !ready || sheetUp ? "" : Errors.human(root.backend.lastError)
 
-    // A submit nobody answered: the backend lets its own claim lapse with an error, but a call
-    // it refused to start says nothing at all, so the button must not wait forever on it.
+    // A submit nobody answered: the backend gives up on its own call and says so
+    // (swapSubmitUnknown), but a click whose call never reached it hears nothing at all, so
+    // the button must not wait forever on it. Whether a swap was made is not known either way.
     Timer {
         id: submitWatchdog
         interval: 95000
@@ -65,7 +75,7 @@ Item {
     function submitTimedOut() {
         if (!root.swapSubmitting) return
         root.swapSubmitting = false
-        reviewDialog.shownError = "The swap did not answer. Nothing was sent; try again."
+        reviewDialog.shownError = root.submitUnknownText
     }
 
     property string approvalNote: ""
@@ -82,16 +92,24 @@ Item {
         && backend.lastSwapOutcomeJson !== ""
         && backend.lastSwapOutcomeJson !== root.dismissedOutcome
 
-    // Ask whoever provides a capability to take over. The provider declares these hand-offs,
-    // so the user stays there and this callback only ever runs to report that nobody went.
+    // Ask whoever provides a capability to take over, through the backend and intents_module.
+    // The provider declares these hand-offs, so the user stays there and the answer only ever
+    // matters to say that nobody went.
+    property var handoffUnavailable: ({})
     function askFor(intent, whenUnavailable) {
         root.intentNote = ""
-        logos.request(intent, ({}), function (res) {
-            if (res.ok || res.error === "cancelled") return
-            root.intentNote = res.error === "unavailable"
-                ? whenUnavailable
-                : "That request did not go through (" + res.error + ")."
-        })
+        var words = root.handoffUnavailable; words[intent] = whenUnavailable; root.handoffUnavailable = words
+        if (intent === "evm.accounts.manage") root.backend.askManageAccounts()
+        else if (intent === "evm.token_lists.configure") root.backend.askConfigureTokenLists()
+    }
+    readonly property var handoff: ready ? j(backend.handoffJson, "{}") : ({})
+    onHandoffChanged: {
+        var h = root.handoff
+        if (h.state === "asking") root.intentNote = ""
+        if (h.state !== "error" || h.error === "cancelled") return
+        root.intentNote = h.error === "unavailable"
+            ? (root.handoffUnavailable[h.intent] || "No app on this device can do that.")
+            : "That request did not go through (" + h.error + ")."
     }
 
     // The wallets still locked: their accounts show once the person unlocks them.
@@ -103,40 +121,37 @@ Item {
     property string unlockNote: ""
     function unlockWallets(seeds) {
         root.unlockNote = ""
-        logos.request("wallets.unlock", ({ seeds: seeds }), function (res) {
-            if (res.ok) { root.backend.refresh(); return }
-            if (res.error === "cancelled") return
-            root.unlockNote = res.error === "unavailable"
-                ? "No app on this device unlocks wallets."
-                : "The wallet was not unlocked. Try again."
-        })
+        root.backend.askUnlockWallets(JSON.stringify({ seeds: seeds }))
+    }
+    // The backend reads again once they are unlocked, or when it isn't known: a timeout or a
+    // failure may cover an unlock the Signer made all the same.
+    readonly property var unlockAsk: ready ? j(backend.unlockJson, "{}") : ({})
+    onUnlockAskChanged: {
+        var u = root.unlockAsk
+        if (u.state === "asking") root.unlockNote = ""
+        if (u.state !== "error" || u.error === "cancelled") return
+        root.unlockNote = u.error === "unavailable"
+            ? "No app on this device unlocks wallets."
+            : u.error === "timeout" || u.error === "failed"
+            ? "It isn't known whether the wallet was unlocked. Check the Signer app before trying again."
+            : "The wallet was not unlocked. Try again."
     }
 
-    // Codes that mean the intent path is CLOSED and no human is looking at the record; the
-    // wallet's rule, verbatim, for the reasons written beside it there. `unavailable` is NOT
-    // on the list: the signer may be openable by hand, and withdrawing there would delete the
-    // record the user was just told to go and approve. Nor is `cancelled`, which is not final:
-    // Back and a newer request leave the record approvable, and a Reject settles by status.
-    function intentPathIsClosed(error) {
-        return error === "bad_request" || error === "not_declared" || error === "timeout"
-    }
-
-    // Point a signer at the swap now waiting on a human. The result is ADVISORY: the sender's
-    // status is what settles the swap.
-    function askToApprove() {
-        var handle = root.ready ? root.backend.pendingApprovalHandle : ""
-        if (handle === "") return
-        root.approvalNote = ""
-        logos.request("evm.signing.approve", ({ handle: handle }), function (res) {
-            // An answer about a swap that is no longer the pending one moves nothing.
-            if (!root.ready || root.backend.pendingApprovalHandle !== handle) return
-            if (res.ok || res.error === "cancelled") return
-            root.approvalNote = res.error === "unavailable"
-                ? "Approve this swap in the Signer app to send it."
-                : "Could not reach a signer (" + res.error + ")."
-            if (root.intentPathIsClosed(res.error))
-                root.backend.cancelSwap()
-        })
+    // The backend points a signer at the swap waiting on a human as its handle arrives, and
+    // withdraws the swap when no signer will show it. The answer is ADVISORY: the sender's
+    // status is what settles the swap. An answer about a swap that is no longer the pending
+    // one says nothing here. Basecamp brings the Signer up only for an ask soon after a click
+    // here, and the ask follows the swap's build, so the words always say where to approve.
+    readonly property var approvalAsk: ready ? j(backend.approvalAskJson, "{}") : ({})
+    onApprovalAskChanged: {
+        var a = root.approvalAsk
+        if (!root.ready || a.handle === undefined || a.handle !== root.backend.pendingApprovalHandle) return
+        if (a.state === "asking") root.approvalNote = ""
+        if (a.state !== "error" || a.error === "cancelled") return
+        // Still approvable in the Signer: not reached by intent, or shown and not answered.
+        root.approvalNote = a.error === "unavailable" || a.error === "timeout" || a.error === "failed"
+            ? "Approve this swap in the Signer app to send it."
+            : "Could not reach a signer (" + a.error + ")."
     }
 
     Connections {
@@ -145,6 +160,15 @@ Item {
             if (root.swapPending) {
                 root.swapSubmitting = false
                 reviewDialog.close()
+            }
+        }
+        function onSwapSubmittingChanged() {
+            if (!root.backend.swapSubmitting) root.swapSubmitting = false
+        }
+        function onSwapSubmitUnknownChanged() {
+            if (root.backend.swapSubmitUnknown) {
+                root.swapSubmitting = false
+                reviewDialog.shownError = root.submitUnknownText
             }
         }
         function onSwapErrorChanged() {
@@ -157,7 +181,7 @@ Item {
             }
         }
         function onPendingApprovalHandleChanged() {
-            if (root.backend.pendingApprovalHandle !== "") root.askToApprove()
+            if (root.backend.pendingApprovalHandle !== "") root.approvalNote = ""
         }
         function onLastSwapOutcomeJsonChanged() {
             if (root.backend.lastSwapOutcomeJson === "") root.dismissedOutcome = ""
@@ -2072,7 +2096,7 @@ Item {
                                         Layout.alignment: Qt.AlignVCenter
                                         implicitWidth: 18
                                         implicitHeight: 18
-                                        visible: root.swapSubmitting
+                                        visible: root.submitting
                                         running: visible
                                         ringColor: Theme.palette.textSecondary
                                     }
@@ -2081,7 +2105,7 @@ Item {
                                         Layout.preferredWidth: 220
                                         variant: LogosButton.Variant.Primary
                                         text: "Review swap"
-                                        enabled: root.ready && !root.swapSubmitting
+                                        enabled: root.ready && !root.submitting
                                                  && swapForm.state === "ready" && advanced.error.length === 0
                                         onClicked: reviewDialog.open()
                                     }
@@ -2664,14 +2688,17 @@ Item {
         onOpened: shownError = ""
         onClosed: shownError = ""
         confirmText: "Confirm swap"
-        busy: root.swapSubmitting
-        confirmEnabled: root.ready && !root.swapSubmitting && !root.swapPending
+        busy: root.submitting
+        confirmEnabled: root.ready && !root.submitting && !root.swapPending
         onConfirmed: {
             shownError = ""
             root.swapSubmitting = true
             root.backend.submitSwap(swapForm.formRequest)
         }
-        onCancelled: close()
+        // While the swap is handed over the backend decides how the review ends: Back, Escape,
+        // a press outside and a drag down do nothing.
+        closePolicy: root.submitting ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onCancelled: if (!root.submitting) close()
     }
 
     // ── pending approval ─────────────────────────────────────────────────────────
@@ -2685,9 +2712,11 @@ Item {
                 objectName: "pendingLabel"
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
+                // Behind the Signer while they decide when Basecamp brought it up; and the
+                // only pointer to it when it didn't.
                 text: root.approvalNote.length > 0
                       ? root.approvalNote
-                      : "Waiting for this swap to be approved."
+                      : "Waiting for you to approve this swap in the Signer app."
             }
             LogosText {
                 objectName: "pendingPollingNote"

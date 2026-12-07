@@ -16,7 +16,7 @@ sheet: **Fee** (the tiers, the network fee and the sender's figures, the overrid
 transactions it took. **Settings**: slippage and deadline, and the two hand-offs to the apps
 that manage accounts and token lists.
 
-## Backend
+## Backend and intents
 
 The backend runs as the core module `uniswap_ui_backend` (`"backend": "module"`), not in
 ui-host. It keeps nothing on disk: slippage, deadline and the network choice live for the
@@ -25,6 +25,27 @@ session. Its one dependency, `uniswap_backend`, publishes its flake's `packages`
 itself (`--dep-package`) as this lock pins them, for `nix run`, `.#ui-dev`,
 `.#ui-dev-portable` (their portable builds) and `.#ui-tests`, until
 `logos-uniswap-backend` publishes its `config`.
+
+The app asks for four intents and provides none: `evm.signing.approve` and `wallets.unlock`
+(the Signer app), `evm.accounts.manage` (Keystore, Keycard) and `evm.token_lists.configure`
+(Token Lists). The backend asks them through `intents_module`, never the view: the view hands
+it what to ask (`askManageAccounts`, `askConfigureTokenLists`, `askUnlockWallets`) and reads
+how each went (`handoffJson`, `unlockJson`), and the backend points a signer at a swap as
+soon as one waits on a human (`approvalAskJson`). Basecamp brings the Signer up only for an
+ask soon after a click in the app, and that ask follows the swap's build, so the waiting
+dialog always says to approve in the Signer app. `bad_request` or `not_declared` from it
+means no signer will show the swap, which is withdrawn (unless its broadcast is already
+claimed: then the poll says how it ends); after `timeout` the Signer showed it, and it stays
+approvable there. A newer request withdraws the one it replaces, a request
+`intents_module` held when it restarted ends as `failed`, and closing the app withdraws every
+request still open, one still on its way once `intents_module` takes it, and waits for those
+withdrawals. From the moment the app starts closing nothing new starts, even once it has closed:
+the polls stop, and no event, retry, reply or slot reads, quotes, submits or asks. A `wallets.unlock` that times out or fails may have unlocked the wallets
+all the same: the backend reads them again, and the view says it isn't known. A read of an
+answer that gets no reply is made again, up to three reads. The view says what happened in its
+own words. A provider still answering only on Basecamp's QML intent path is not asked:
+this release goes with the Signer, Keystore, Keycard and Token Lists releases that answer
+through `intents_module`.
 
 ## What this module cannot do
 
@@ -105,20 +126,38 @@ shows the same rows as calls, titled with the labels the backend gave them.
 ## Testing
 
 ```bash
-doctests/run_tables.sh          # test_apply.cpp, then the three view probes
+doctests/run_tables.sh          # test_apply.cpp and test_intents.cpp, then the three view probes
 python3 doctests/assert_ui.py   # the claims a source file can answer for
 nix run .#ui-tests              # tests/*.mjs in Basecamp
+nix run .#ui-tests-swaps        # tests/swaps.mjs, against a stand-in uniswap_backend
+nix build .#checks.<system>.backend-tests   # tests/backend: nothing starts once the app closes
 ```
 
+`tests/backend` builds the backend against fakes of the SDK the builder generates and closes
+the app with a network retry, the quote poll, events, a balances reply and an ask still open, and
+calls every slot after it.
+
 `doctests/test_apply.cpp` runs every guard that decides whether a reply reaches the screen,
-and the request this view hands its backend. The swap rules themselves (the form, the
+and the request this view hands its backend; `test_intents.cpp`, what the backend makes of
+`intents_module`'s replies. The swap rules themselves (the form, the
 sender's request, the purpose, the grouping of history) are the backend's, tested there.
 `doctests/probe_swap.qml` and `probe_intents.qml` stand the view up under an offscreen Qt with
 a fabricated backend and assert what it **says**: every state of the swap button, the quote rows, the review, the
-signer hand-off and each of its answers.
+asks it hands its backend and each of their answers.
 
 `nix run .#ui-tests` runs `tests/*.mjs` in Basecamp: the backend as a core module
-(`backend-module.mjs`).
+(`backend-module.mjs`) and the asks through `intents_module` (`intents.mjs`, with a provider app,
+`tests/fixtures/intents-provider`, installed beside this one).
+
+`nix run .#ui-tests-swaps` runs `tests/swaps.mjs` against a stand-in `uniswap_backend`
+(`tests/fixtures/standin-backend`: its contract, one network and one account, and swaps that
+end as the test says), installed in its place: the approval each swap asks for, what each
+answer does to the swap, what the waiting dialog says, and an `intents_module` restart; and
+`submitSwap` itself, called again while a swap is being handed over or waits on a signer
+(refused, the first one kept), and a submit that gets no answer (said to be unknown, with
+"check Activity", never "nothing was sent"). Both
+runners open a request only soon after a click in the asking app
+(`--intents-attention interactive`), as Basecamp does for an app a person installed.
 
 `doctests/uniswap-ui-e2e.test.yaml` builds the plugin, the backend and the reusable modules
 under it, stands it up in Basecamp's standalone mode (`--module`), and drives the three sections over the QML

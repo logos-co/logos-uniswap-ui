@@ -88,6 +88,13 @@ class UniswapUi
     // first one. Set as `pendingRequestId` clears, because that is the instant the waiting
     // dialog disappears — the shell may be returning the user here at exactly that moment.
     PROP(QString lastSwapOutcomeJson="" READONLY)
+    // A swap being handed to the backend, from submitSwap() until it is taken, refused or its
+    // answer given up on. Meanwhile no other swap starts, and the review stays up.
+    PROP(bool swapSubmitting=false READONLY)
+    // The last submit got no answer: the backend may have made the swap, so whether one waits
+    // on a signer is not known. Nothing retries it. Cleared by the next submit, or by a late
+    // answer.
+    PROP(bool swapSubmitUnknown=false READONLY)
 
     // This app's own swaps on the selected account and network, newest first, one entry per
     // bundle: `[{ requestId, status, timestamp, hashes, legs: [rows], swap: meta, label }]`.
@@ -119,4 +126,21 @@ class UniswapUi
     SLOT(void refreshSwaps())
     // Sweep the selected account's still-pending transactions for receipts.
     SLOT(void refreshPending())
+
+    // What this app asks other apps for, through intents_module. Each is
+    // `{ n, state: asking|waiting|ok|error, error? }` for the newest request of its kind;
+    // `error` is intents_module's code, and the view puts it in words.
+    // The hand-offs to the apps that manage accounts and token lists, with the `intent` asked.
+    PROP(QString handoffJson="{}" READONLY)
+    // Unlocking wallets in the app that holds them. On `ok` the backend reads again, and on
+    // `timeout` or `failed` too, as the wallets may have been unlocked all the same.
+    PROP(QString unlockJson="{}" READONLY)
+    // Pointing a signer at the swap waiting on a human, asked as its handle arrives, with that
+    // `handle`. bad_request or not_declared withdraws the swap; after timeout it stays
+    // approvable in the Signer.
+    PROP(QString approvalAskJson="{}" READONLY)
+    SLOT(void askManageAccounts())
+    SLOT(void askConfigureTokenLists())
+    // `paramsJson`: wallets.unlock's params, the locked wallets the view lists.
+    SLOT(void askUnlockWallets(QString paramsJson))
 }
