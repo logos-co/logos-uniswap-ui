@@ -27,11 +27,12 @@ Item {
     function node(name) { return find(view.item, name) || ({ text: "<missing>", visible: "<missing>" }) }
 
     property var selections: []
-    property var requests: []
-    property var reply: null
+    // What the view asked its backend to unlock; it never asks on Basecamp's QML intent path.
+    property var unlocks: []
+    property int qmlPath: 0
     property var logos: ({
         module: function (n) { return fake }, isViewModuleReady: function (n) { return true },
-        request: function (intent, params, cb) { probe.requests = probe.requests.concat([{ intent: intent, params: params }]); probe.reply = cb }
+        request: function () { probe.qmlPath++ }
     })
 
     readonly property var roster: [
@@ -54,6 +55,8 @@ Item {
         property bool catalogueLoading: false
         property bool feeTiersLoading: false
         property bool swapPolling: false
+        property bool swapSubmitting: false
+        property bool swapSubmitUnknown: false
         property string activeNetworkJson: JSON.stringify({ chainId: 11155111, name: "Sepolia", nativeSymbol: "ETH", testnet: true })
         property string networksJson: "[]"
         property string verifiedProxyJson: JSON.stringify({ ok: true, chainId: 11155111, mode: "off" })
@@ -63,6 +66,8 @@ Item {
         property string accountWalletsJson: "{}"
         property string accountRosterJson: JSON.stringify(probe.roster)
         property string signerWalletsJson: JSON.stringify([{ seed: "s1", name: "Main", locked: false, kinds: ["keystore"] }])
+        property string unlockJson: "{}"
+        function askUnlockWallets(params) { probe.unlocks = probe.unlocks.concat([params]) }
         property string tokensJson: "[]"
         property string balancesJson: "[]"
         property string balancesRoute: "direct"
@@ -160,9 +165,10 @@ Item {
             check("the page says why", probe.node("lockedStateNote").visible, true)
             var unlock = probe.node("accountsUnlock_Keystore")
             unlock.clicked()
-            check("Unlock asks for Keystore's wallets only", JSON.stringify(probe.requests[probe.requests.length - 1]),
-                  JSON.stringify({ intent: "wallets.unlock", params: { seeds: ["s1", "s3"] } }))
-            probe.reply({ ok: false, error: "unavailable" })
+            check("Unlock asks the backend for Keystore's wallets only", probe.unlocks[probe.unlocks.length - 1],
+                  JSON.stringify({ seeds: ["s1", "s3"] }))
+            check("...and nothing on the QML path", probe.qmlPath, 0)
+            fake.unlockJson = JSON.stringify({ n: 1, state: "error", error: "unavailable" })
             check("an Unlock nobody answers says so", probe.node("unlockNote").text, "No app on this device unlocks wallets.")
 
             console.log("")

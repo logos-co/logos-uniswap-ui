@@ -1,0 +1,23 @@
+{
+  "name": "uniswap_backend",
+  "display_name": "Uniswap Backend (stand-in)",
+  "version": "0.2.0",
+  "type": "core",
+  "interface": "cdylib",
+  "concurrency": "multi",
+  "category": "wallet",
+  "description": "Test fixture for uniswap_ui's `nix run .#ui-tests-swaps`: uniswap_backend's contract with no chain behind it. Not shipped.",
+  "author": "Logos Core Team",
+  "main": "uniswap_backend_plugin",
+  "dependencies": [],
+  "include": [],
+  "capabilities": [],
+  "codegen": {
+    "rust": { "crate": "rust-lib", "trait": "UniswapBackendModule", "source": "src/glue.rs" }
+  },
+  "nix": {
+    "external_libraries": [],
+    "packages": { "build": [], "runtime": [] },
+    "cmake": { "find_packages": [], "extra_include_dirs": [] }
+  }
+}

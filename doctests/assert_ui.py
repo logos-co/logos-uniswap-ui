@@ -39,8 +39,19 @@ check("no password parameter on the .rep", re.search(r"password", REP_CODE, re.I
 check("...though the comment forbidding one is there", "NO password" in REP)
 check("...nor on the backend", re.search(r"password|privateKey|mnemonic|seed", CPP + HDR, re.I) is None)
 check("the view never calls a module itself", "logos.module(" in QML and ".call(" not in QML)
-check("the only intents are the four declared",
-      sorted(set(re.findall(r'logos\.request\("([a-z_.]+)"', QML)) | {m for m in re.findall(r'askFor\("([a-z_.]+)"', QML)}),
+# Every ask goes from the backend through intents_module; the view only hands the backend
+# what to ask. Basecamp's QML intent path is gone from every view file, the kits included.
+VIEW_FILES = sorted(p for p in (SRC / "qml").rglob("*") if p.suffix in (".qml", ".js"))
+QML_PATH = [f"{p.relative_to(SRC)}: {needle}" for p in VIEW_FILES for needle in
+            ("logos.request(", "logos.respond(", "onIntentRequested") if needle in p.read_text()]
+check("no view file asks or answers on Basecamp's QML intent path", QML_PATH, [])
+check("...read over the view's files, which are there",
+      any(p.name == "UniswapView.qml" for p in VIEW_FILES) and len(VIEW_FILES) >= 2, True)
+check("the only intents are the four declared, asked by the backend",
+      sorted(set(re.findall(r'QStringLiteral\("((?:evm|wallets)\.[a-z_.]+)"\)', CPP))),
+      ["evm.accounts.manage", "evm.signing.approve", "evm.token_lists.configure", "wallets.unlock"])
+check("...each one the backend's metadata declares in `uses`",
+      sorted(u["intent"] for u in META["uses"]),
       ["evm.accounts.manage", "evm.signing.approve", "evm.token_lists.configure", "wallets.unlock"])
 
 print("0a. backend-authored strings are rendered as plain text")
@@ -72,7 +83,8 @@ check("...and publishScope writes all twelve", sorted(set(inside)), sorted({
 
 print("0c. every module call is bounded")
 async_calls = re.findall(r"AsyncResult\(", CPP)
-timeouts = re.findall(r"Timeout\(k(?:Call|SwapCall)BudgetMs\)", CPP)
+# A call the unload makes is budgeted from the time it has left: timeLeftMs(budget).
+timeouts = re.findall(r"Timeout\((?:timeLeftMs\()?k(?:(?:Call|SwapCall)BudgetMs|IntentCallMs)\)?\)", CPP)
 check("every AsyncResult call carries a budget", len(async_calls), len(timeouts))
 check("...and there are calls to bound", len(async_calls) >= 8)
 check("a quote and a swap wait for the backend's whole allowance",
@@ -98,7 +110,7 @@ check("...and a row is ticked by the published chain, not by an index",
 
 print("0e. the swap is offered only when the quote says it can be paid for")
 check("the button is enabled on the ready state alone",
-      re.search(r'objectName: "swapButton".*?enabled: root\.ready && !root\.swapSubmitting\s*&& swapForm\.state === "ready"', QML, re.S) is not None)
+      re.search(r'objectName: "swapButton".*?enabled: root\.ready && !root\.submitting\s*&& swapForm\.state === "ready"', QML, re.S) is not None)
 check("the review confirm is what submits", "root.backend.submitSwap(swapForm.formRequest)" in QML)
 check("...and the swap button only opens the review", re.search(r'objectName: "swapButton".*?onClicked: reviewDialog\.open\(\)', QML, re.S) is not None)
 
@@ -110,6 +122,9 @@ check("no line renders swapError or lastError raw",
 check("errors lose their machine code", "Errors.human(" in QML
       and "replace(/^[A-Z][A-Za-z]+:\\s*/" in (SRC / "qml" / "errors.js").read_text())
 check("a Confirm nobody answers is let go", "onTriggered: root.submitTimedOut()" in QML)
+check("...and nothing on screen says a swap with no answer was not made", "Nothing was sent" not in QML)
+check("while a swap is handed over the review can't be put away",
+      "closePolicy: root.submitting ? Popup.NoAutoClose" in QML and "onCancelled: if (!root.submitting) close()" in QML)
 
 print("0g. the swap's action is pinned, and no scroll view draws a horizontal bar")
 check("the swap form scrolls above a pinned action bar holding Review swap",

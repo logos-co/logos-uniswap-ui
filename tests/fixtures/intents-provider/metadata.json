@@ -1,0 +1,33 @@
+{
+  "name": "uniswap_intents_provider",
+  "display_name": "Uniswap Intents Provider",
+  "version": "1.0.0",
+  "type": "ui_qml",
+  "interface": "universal",
+  "category": "testing",
+  "description": "Test fixture for uniswap_ui: an app whose backend provides the four intents Uniswap asks for, answering each as told (not a real app)",
+  "main": "uniswap_intents_provider_plugin",
+  "backend": "module",
+  "icon": "src/icons/icon.png",
+  "view": "qml/Main.qml",
+  "dependencies": [],
+  "interface_dependencies": [
+    { "name": "intents", "file": "contracts/intents.lidl", "input": "logos-intents-module" }
+  ],
+  "provides": [
+    { "intent": "evm.signing.approve" },
+    { "intent": "evm.accounts.manage" },
+    { "intent": "wallets.unlock" },
+    { "intent": "evm.token_lists.configure" }
+  ],
+  "codegen": {
+    "rep": "src/UniswapIntentsProvider.rep",
+    "backend_class": "UniswapIntentsProviderBackend",
+    "backend_header": "UniswapIntentsProviderBackend.h"
+  },
+  "nix": {
+    "packages": { "build": [], "runtime": [] },
+    "external_libraries": [],
+    "cmake": { "find_packages": [], "extra_sources": [] }
+  }
+}
