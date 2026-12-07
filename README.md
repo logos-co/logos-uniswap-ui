@@ -47,16 +47,19 @@ means no signer will show the swap, which is withdrawn (unless its broadcast is 
 claimed: then the poll says how it ends); after `timeout` the Signer showed it, and it stays
 approvable there. A newer request withdraws the one it replaces, a request
 `intents_module` held when it restarted ends as `failed`, and closing the app withdraws every
-request still open, one still on its way once `intents_module` takes it. A swap nothing will
-follow (one made after its submit was given up on, and, as the app closes, the one waiting on a
-signer and one a submit still on its way makes) has its status read first: a person may have
-approved it, and that read broadcasts it. It is withdrawn only if the read says it still awaits approval.
-Anything else, a refused withdrawal or no reply leaves it unresolved, logged as a warning with its
-request id and why, never as withdrawn. The sender's cancel doesn't check the approval itself, so
-one landing between the read and the withdrawal is still undone
-([logos-evm-tx-sender-module#17](https://github.com/logos-co/logos-evm-tx-sender-module/issues/17)).
-The unload waits for all of it, but 8 s at most (the host waits 10 s), and every call it makes
-has the time left as its budget; whatever is still out then is logged as unresolved. From the
+request still open, one still on its way once `intents_module` takes it. The swap waiting on a
+signer, and one a submit still on its way makes (the unload waits for that reply), have their
+status read once: a person may have approved it, and that read broadcasts it. Then each is
+logged with its request id and status, as unresolved unless it was rejected or cancelled, and
+left alone. Nothing withdraws a swap on its own, as the app closes or after: `tx_sender_module`
+answers `awaitingApproval` both for a swap no one has approved and for one a device is still
+signing after the person's yes, so a withdrawal could undo that yes. Safe withdrawal is
+[logos-evm-tx-sender-module#17](https://github.com/logos-co/logos-evm-tx-sender-module/issues/17).
+A swap made after its submit was given up on is logged as unresolved the same way. The Signer
+still shows each of them, and Activity once it is sent. The person's own Cancel withdraws as
+before, and so does `bad_request` or `not_declared` from the Signer. The unload waits for all of
+it, but 8 s at most (the host waits 10 s), and every call it makes has the time left as its
+budget; whatever is still out then is logged as unresolved. From the
 moment the app starts closing nothing new starts but this, and nothing at all once it has closed:
 the polls stop, and no event, retry, reply or slot reads, quotes, submits or asks. A `wallets.unlock` that times out or fails may have unlocked the wallets
 all the same: the backend reads them again, and the view says it isn't known. A read of an
@@ -153,10 +156,10 @@ nix build .#checks.<system>.backend-tests   # tests/backend: what closing the ap
 
 `tests/backend` builds the backend against fakes of the SDK the builder generates and closes
 the app with a network retry, the quote poll, events, a balances reply and an ask still open, and
-calls every slot after it. It also closes it with a swap waiting on a signer, a submit on its
-way and a swap made after its submit was given up on, answering each read and withdrawal as a
-signer that approved, rejected or did nothing would, or not at all, past the unload's deadline;
-and restarts `intents_module` during an unlock.
+calls every slot after it. It also closes it with a swap waiting on a signer and a submit on
+its way, answering each read as a signer that approved, rejected or did nothing would, or not at
+all, past the unload's deadline, and checks that no swap is withdrawn; leaves a swap made after
+its submit was given up on; and restarts `intents_module` during an unlock.
 
 `doctests/test_apply.cpp` runs every guard that decides whether a reply reaches the screen,
 and the request this view hands its backend; `test_intents.cpp`, what the backend makes of

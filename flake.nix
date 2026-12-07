@@ -107,8 +107,8 @@
         '';
 
       # tests/backend: UniswapUiBackend itself against fakes of the SDK the builder generates:
-      # nothing new starts once the app closes but the close of a swap nothing will follow, which
-      # reads its status first and ends by the unload's deadline.
+      # nothing new starts once the app closes but one status read of a swap nothing will follow,
+      # which ends by the unload's deadline, and no swap is withdrawn.
       # `nix build .#checks.<system>.backend-tests`.
       backendTests = system:
         let pkgs = logos-module-builder.inputs.nixpkgs.legacyPackages.${system};

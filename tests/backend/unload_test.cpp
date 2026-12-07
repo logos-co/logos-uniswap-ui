@@ -3,9 +3,10 @@
 // Synchronous unload. The asks still open are withdrawn, and the unload waits for that.
 //
 // A swap nothing will follow once the app is gone (the one waiting on a signer, one a submit on
-// its way makes, one made after its submit was given up on) is read first and withdrawn only if
-// that read says it still awaits approval; anything else is logged as unresolved. The unload
-// waits for all of it, up to its own deadline, and calls unloadFinished() once.
+// its way makes) is read once and logged with its status, and never withdrawn: tx_sender_module
+// reads a swap a device is signing after the person's yes as awaitingApproval. A swap made after
+// its submit was given up on is logged the same way, unread. The unload waits for the reads, up
+// to its own deadline, and calls unloadFinished() once.
 
 #include "uniswap_ui_backend.h"
 #include "logos_sdk.h"
@@ -179,45 +180,44 @@ private slots:
         QCOMPARE(m_finished, 1);
     }
 
-    // ---- a swap nothing will follow: status first, withdrawn only while awaiting approval ----
+    // ---- a swap nothing will follow: read once, logged, never withdrawn ----
 
-    // The swap waiting on a signer at unload is read, and withdrawn as it still awaits approval.
-    // It used to be left as it was, with no read and no withdrawal.
-    void aSwapAwaitingApprovalIsReadThenWithdrawn() {
+    // The swap waiting on a signer at unload reads awaitingApproval, which may be a device signing
+    // after the person approved: it is not withdrawn, and is logged unresolved with its status.
+    // The unload used to withdraw it on that read.
+    void aSwapAwaitingApprovalAtCloseIsNotWithdrawn() {
         pendingSwap(QStringLiteral("s1"));
         QVERIFY(unload() == LogosShutdown::Asynchronous);
         QCOMPARE(calls().names.count(kStatus), 1);
-        QCOMPARE(calls().names.count(kCancelAsync), 0);
         calls().answer(kStatus, kAwaiting);
-        QCOMPARE(calls().names.count(kCancelAsync), 1);
-        QVERIFY(calls().names.indexOf(kStatus) < calls().names.indexOf(kCancelAsync));
         calls().answer(QStringLiteral("intents_module.cancel"), QStringLiteral(R"({"ok":true})"));
-        QCOMPARE(m_finished, 0);
-        calls().answer(kCancelAsync, kCancelled);
         QCOMPARE(m_finished, 1);
+        QTest::qWait(100);
+        QCOMPARE(calls().names.count(kCancelAsync), 0);
         QCOMPARE(calls().names.count(kCancelSync), 0);
-        QVERIFY(logged("I", "swap s1 (waiting on a signer) is withdrawn"));
-        QVERIFY(!logged("W", "s1"));
+        QVERIFY(logged("W", "swap s1 (waiting on a signer) is unresolved at close: status awaitingApproval"));
+        QVERIFY(!logged("I", "is withdrawn"));
     }
 
-    // Approved meanwhile, or anything else that read can say: no withdrawal, and the swap is
-    // logged as unresolved, never as withdrawn. The read itself is what broadcasts an approved one.
-    void aSwapNotAwaitingApprovalIsLeftUnresolved_data() {
+    // Whatever the read says, or none, the swap is logged unresolved with it, and not withdrawn.
+    // The read itself is what broadcasts one the person approved.
+    void aSwapReadAtCloseIsLoggedUnresolved_data() {
         QTest::addColumn<QString>("reply");
         QTest::addColumn<QString>("reason");
+        QTest::newRow("awaitingApproval") << R"({"ok":true,"status":"awaitingApproval","final":false})" << "status awaitingApproval";
         QTest::newRow("broadcasting") << R"({"ok":true,"status":"broadcasting","final":false})" << "status broadcasting";
         QTest::newRow("broadcast") << R"({"ok":true,"status":"broadcast","hash":"0xh","final":true})" << "status broadcast";
         QTest::newRow("stuck") << R"({"ok":true,"status":"stuck","final":true})" << "status stuck";
-        QTest::newRow("failed") << R"({"ok":true,"status":"failed","reason":"leg 1","final":true})" << "status failed";
+        QTest::newRow("failed") << R"({"ok":true,"status":"failed","reason":"leg 1","final":true})" << "status failed (leg 1)";
         QTest::newRow("held by the gate") << R"({"ok":true,"status":"awaitingApproval","blocked":true,"reason":"proxy down","final":false})"
-                                          << "approved, and held by the sender";
+                                          << "status awaitingApproval (blocked, proxy down)";
         QTest::newRow("held, locked") << R"({"ok":true,"status":"awaitingApproval","locked":true,"final":false})"
-                                      << "approved, and held by the sender";
+                                      << "status awaitingApproval (locked)";
         QTest::newRow("refused") << R"({"ok":false,"error":"no time left to read the approval","final":false})"
                                  << "its status read was refused";
         QTest::newRow("no reply") << QString() << "its status read got no reply";
     }
-    void aSwapNotAwaitingApprovalIsLeftUnresolved() {
+    void aSwapReadAtCloseIsLoggedUnresolved() {
         QFETCH(QString, reply);
         QFETCH(QString, reason);
         pendingSwap(QStringLiteral("s2"));
@@ -229,6 +229,7 @@ private slots:
         else
             calls().answer(kStatus, reply);
         QCOMPARE(m_finished, 1);
+        QTest::qWait(100);
         QCOMPARE(calls().names.count(kCancelAsync), 0);
         QCOMPARE(calls().names.count(kCancelSync), 0);
         QVERIFY(logged("W", "swap s2 (waiting on a signer) is unresolved at close: " + reason));
@@ -247,22 +248,26 @@ private slots:
         QVERIFY(!logged("W", "s9"));
     }
 
-    // Read as awaiting approval, but the withdrawal is refused (its broadcast was claimed in
-    // between): unresolved, not cleaned up.
-    void aRefusedWithdrawalIsUnresolved() {
-        pendingSwap(QStringLiteral("s3"));
+    // Nothing withdraws a swap during or after the unload: not the read, not intents_module
+    // starting over, not a status event, not the Cancel slot.
+    void nothingWithdrawsASwapAtOrAfterTheUnload() {
+        pendingSwap(QStringLiteral("s10"));
         QVERIFY(unload() == LogosShutdown::Asynchronous);
-        calls().answer(QStringLiteral("intents_module.cancel"), QStringLiteral(R"({"ok":true})"));
         calls().answer(kStatus, kAwaiting);
-        calls().answer(kCancelAsync, QStringLiteral(R"({"ok":false,"error":"this send is being broadcast and can no longer be cancelled"})"));
+        calls().answer(QStringLiteral("intents_module.cancel"), QStringLiteral(R"({"ok":true})"));
         QCOMPARE(m_finished, 1);
-        QVERIFY(logged("W", "swap s3 (waiting on a signer) is unresolved at close: its withdrawal was refused"));
-        QVERIFY(!logged("I", "is withdrawn"));
+        calls().subscription(logos::SubStatus::Armed, 2);
+        m_modules->uniswap_backend.swapStatusChanged(QStringLiteral("s10"));
+        m_backend->cancelSwap();
+        QTest::qWait(200);
+        QCOMPARE(calls().names.count(kCancelAsync), 0);
+        QCOMPARE(calls().names.count(kCancelSync), 0);
+        QCOMPARE(m_finished, 1);
     }
 
-    // A submit on its way at unload: the unload waits for its reply, and closes the swap it made,
-    // asking no signer. It used to return Synchronous with the submit still out.
-    void anInFlightSubmitIsWaitedForAndItsSwapClosed() {
+    // A submit on its way at unload: the unload waits for its reply, and reads the swap it made,
+    // asking no signer and withdrawing nothing. It used to return Synchronous with the submit out.
+    void anInFlightSubmitIsWaitedForAndItsSwapRead() {
         startBackend();
         m_backend->submitSwap(kQuote);
         QVERIFY(unload() == LogosShutdown::Asynchronous);
@@ -271,10 +276,11 @@ private slots:
         QCOMPARE(m_finished, 0);
         QCOMPARE(calls().names.count(kStatus), 1);
         calls().answer(kStatus, kAwaiting);
-        calls().answer(kCancelAsync, kCancelled);
         QCOMPARE(m_finished, 1);
+        QTest::qWait(100);
+        QCOMPARE(calls().names.count(kCancelAsync), 0);
         QCOMPARE(calls().names.count(QStringLiteral("intents_module.request")), 0);
-        QVERIFY(logged("I", "swap s4 (made by a submit answered as the app closed) is withdrawn"));
+        QVERIFY(logged("W", "swap s4 (made by a submit answered as the app closed) is unresolved at close: status awaitingApproval"));
     }
 
     // ...and one the backend refused made nothing, so nothing more is called.
@@ -327,21 +333,6 @@ private slots:
         QCOMPARE(m_finished, 1);
     }
 
-    // A withdrawal still to make when the deadline comes is not made.
-    void aWithdrawalLeftAtTheDeadlineIsNotMade() {
-        pendingSwap(QStringLiteral("s8"));
-        QVERIFY(unload() == LogosShutdown::Asynchronous);
-        calls().answer(QStringLiteral("intents_module.cancel"), QStringLiteral(R"({"ok":true})"));
-        calls().answer(kStatus, kAwaiting);
-        QCOMPARE(calls().names.count(kCancelAsync), 1);
-        QVERIFY(calls().timeouts.value(kCancelAsync).last() <= 8000);
-        QTRY_COMPARE_WITH_TIMEOUT(m_finished, 1, 9000);
-        QVERIFY(logged("W", "swap s8 (waiting on a signer) is unresolved at close: its withdrawal got no reply by the unload's deadline"));
-        calls().answer(kCancelAsync, kCancelled);
-        QCOMPARE(m_finished, 1);
-        QVERIFY(!logged("I", "is withdrawn"));
-    }
-
     // ---- intents_module restarting ----
 
     // A restart during an unlock may follow the Signer unlocking the wallets: they are read again.
@@ -359,50 +350,20 @@ private slots:
         QVERIFY(m_backend->unlockJson().contains(QStringLiteral("\"failed\"")));
     }
 
-    // ---- a swap made after its submit was given up on (withdrawLateSwap) ----
+    // ---- a swap made after its submit was given up on (leaveLateSwap) ----
 
-    // Read before it is withdrawn, and only withdrawn while it awaits approval. It used to be
-    // withdrawn unread, by a synchronous cancel_swap queued on the event loop.
-    void aLateSwapIsReadBeforeItIsWithdrawn() {
+    // Logged unresolved and left alone: nothing reads it, withdraws it, or holds the unload for it.
+    // It used to be read, then withdrawn on awaitingApproval, which a device signing after the
+    // person's yes also reads as.
+    void aLateSwapIsLoggedNotWithdrawn() {
         startBackend();
-        m_backend->withdrawLateSwap(QStringLiteral("late-1"));
+        m_backend->leaveLateSwap(QStringLiteral("late-1"));
         QTest::qWait(50);
-        QCOMPARE(calls().names.count(kCancelSync), 0);
-        QCOMPARE(calls().names.count(kStatus), 1);
-        QCOMPARE(calls().timeouts.value(kStatus).last(), kCallBudgetMs);
-        calls().answer(kStatus, kAwaiting);
-        QCOMPARE(calls().names.count(kCancelAsync), 1);
-        calls().answer(kCancelAsync, kCancelled);
-        QVERIFY(logged("I", "swap late-1 (made after its submit was given up on) is withdrawn"));
-    }
-
-    // ...and one the person approved meanwhile is left to its broadcast.
-    void anApprovedLateSwapIsNotWithdrawn() {
-        startBackend();
-        m_backend->withdrawLateSwap(QStringLiteral("late-2"));
-        calls().answer(kStatus, QStringLiteral(R"({"ok":true,"status":"broadcasting","final":false})"));
-        QTest::qWait(50);
+        QCOMPARE(calls().names.count(kStatus), 0);
         QCOMPARE(calls().names.count(kCancelAsync), 0);
         QCOMPARE(calls().names.count(kCancelSync), 0);
-        QVERIFY(logged("W", "swap late-2 (made after its submit was given up on) is unresolved: status broadcasting"));
-    }
-
-    // Its closing is counted in the unload's wait, whether it began before the unload or during
-    // it. A withdrawal queued just before the unload used to run after it, unread and uncounted.
-    void aLateSwapIsCountedInTheUnload() {
-        startBackend();
-        m_backend->withdrawLateSwap(QStringLiteral("late-3"));
-        QVERIFY(unload() == LogosShutdown::Asynchronous);
-        QTest::qWait(50);
-        QCOMPARE(calls().names.count(kCancelSync), 0);
-        QCOMPARE(m_finished, 0);
-        calls().answer(kStatus, kAwaiting);
-        QCOMPARE(calls().names.count(kCancelAsync), 1);
-        QVERIFY(calls().timeouts.value(kCancelAsync).last() <= 8000);
-        QCOMPARE(m_finished, 0);
-        calls().answer(kCancelAsync, kCancelled);
-        QCOMPARE(m_finished, 1);
-        QVERIFY(logged("I", "swap late-3 (made after its submit was given up on) is withdrawn"));
+        QVERIFY(logged("W", "swap late-1 (made after its submit was given up on) is unresolved: nothing here follows it, and it isn't withdrawn"));
+        QVERIFY(unload() == LogosShutdown::Synchronous);
     }
 
     // Once the unload is done, nothing of it starts: it is logged as unresolved.
@@ -410,7 +371,7 @@ private slots:
         startBackend();
         QVERIFY(unload() == LogosShutdown::Synchronous);
         const QStringList before = calls().names;
-        m_backend->withdrawLateSwap(QStringLiteral("late-4"));
+        m_backend->leaveLateSwap(QStringLiteral("late-4"));
         QTest::qWait(100);
         QCOMPARE(calls().names, before);
         QCOMPARE(m_finished, 0);

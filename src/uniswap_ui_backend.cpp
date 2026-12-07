@@ -35,33 +35,38 @@ QString failure(const QString &why)
     return toJson(QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
 }
 
-// What a status read means for a swap nothing will follow. Only `awaitingApproval` is withdrawn,
-// and not one the sender holds after its approval (`blocked`: the verified gate; `locked`: the
-// account's history), which reads the same. `rejected` and `cancelled` ended with nothing sent.
-// Anything else, a refusal or no reply is unresolved, with the reason.
-struct CloseStep {
-    enum Kind { Withdraw, Ended, Unresolved } kind = Unresolved;
-    QString detail;
-};
-CloseStep closeStep(const QString &reply)
+// How a status read leaves a swap nothing will follow, for the log. `rejected` and `cancelled`
+// ended with nothing sent. Anything else is still in flight, or not known: unresolved, with its
+// status. `awaitingApproval` included: the sender (logos-evm-tx-sender-module f1754c3,
+// advance_send) answers it while the signer manager says offered, rendered or signing, and
+// signing is a device at work AFTER the person approved. No status says a swap may be withdrawn
+// without undoing a yes.
+bool endedAtClose(const QString &reply, QString *detail)
 {
-    if (reply.isEmpty())
-        return {CloseStep::Unresolved, QStringLiteral("its status read got no reply")};
-    const QJsonObject r = parseObject(reply);
-    if (!r.value(QStringLiteral("ok")).toBool())
-        return {CloseStep::Unresolved, QStringLiteral("its status read was refused: %1").arg(replyError(reply))};
-    const QString status = r.value(QStringLiteral("status")).toString();
-    if (status == QLatin1String("awaitingApproval")) {
-        if (r.value(QStringLiteral("blocked")).toBool() || r.value(QStringLiteral("locked")).toBool())
-            return {CloseStep::Unresolved, QStringLiteral("approved, and held by the sender: %1")
-                                               .arg(r.value(QStringLiteral("reason")).toString())};
-        return {CloseStep::Withdraw, status};
+    if (reply.isEmpty()) {
+        *detail = QStringLiteral("its status read got no reply");
+        return false;
     }
-    if (status == QLatin1String("rejected") || status == QLatin1String("cancelled"))
-        return {CloseStep::Ended, status};
+    const QJsonObject r = parseObject(reply);
+    if (!r.value(QStringLiteral("ok")).toBool()) {
+        *detail = QStringLiteral("its status read was refused: %1").arg(replyError(reply));
+        return false;
+    }
+    const QString status = r.value(QStringLiteral("status")).toString();
+    if (status == QLatin1String("rejected") || status == QLatin1String("cancelled")) {
+        *detail = status;
+        return true;
+    }
+    QStringList notes;
+    for (const char *flag : {"blocked", "locked"})
+        if (r.value(QLatin1String(flag)).toBool())
+            notes << QLatin1String(flag);
     const QString reason = r.value(QStringLiteral("reason")).toString();
-    return {CloseStep::Unresolved, QStringLiteral("status %1%2").arg(status.isEmpty() ? QStringLiteral("not given") : status,
-                                                                     reason.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(reason))};
+    if (!reason.isEmpty())
+        notes << reason;
+    *detail = QStringLiteral("status %1%2").arg(status.isEmpty() ? QStringLiteral("not given") : status,
+                                                notes.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(notes.join(QStringLiteral(", "))));
+    return false;
 }
 
 } // namespace
@@ -376,10 +381,11 @@ LogosShutdown UniswapUiBackend::aboutToUnload()
 {
     // The asks still open are withdrawn: nobody is left here to hear their answers. One whose
     // request() call is still on its way is withdrawn when its reply brings the handle. The provider
-    // isn't told: what it shows stays up. The swap waiting on a signer is closed (closeSwap), and so
-    // is any swap a submit still on its way makes. The unload waits for all of it, up to its
-    // deadline. From here on nothing new starts: the polls stop, and the slots, the events and the
-    // replies' continuations call no module but these, and none at all once the unload is done.
+    // isn't told: what it shows stays up. The swap waiting on a signer, and any swap a submit still
+    // on its way makes, is read once and logged, never withdrawn (readSwapAtClose). The unload waits
+    // for all of it, up to its deadline. From here on nothing new starts: the polls stop, and the
+    // slots, the events and the replies' continuations call no module but these, and none at all
+    // once the unload is done.
     m_unloading = true;
     m_unloadDeadline.setRemainingTime(kUnloadDeadlineMs);
     for (QTimer *poll : {&m_sendPoll, &m_pendingPoll, &m_vpPoll, &m_quotePoll})
@@ -387,11 +393,11 @@ LogosShutdown UniswapUiBackend::aboutToUnload()
     for (IntentAsk *ask : {&m_handoffAsk, &m_unlockAsk, &m_approvalAsk})
         withdraw(ask->drop());
     if (!pendingRequestId().isEmpty())
-        closeSwap(pendingRequestId(), QStringLiteral("waiting on a signer"));
-    m_unloadWaits = m_requesting > 0 || m_withdrawing > 0 || m_submitsOut > 0 || m_closingCalls > 0;
+        readSwapAtClose(pendingRequestId(), QStringLiteral("waiting on a signer"));
+    m_unloadWaits = m_requesting > 0 || m_withdrawing > 0 || m_submitsOut > 0 || !m_readingSwaps.isEmpty();
     if (m_unloadWaits) {
-        qInfo().noquote() << "uniswap_ui: closing once" << m_submitsOut << "submit(s)," << m_closingCalls
-                          << "swap read(s) or withdrawal(s)," << m_requesting << "request(s) and"
+        qInfo().noquote() << "uniswap_ui: closing once" << m_submitsOut << "submit(s)," << m_readingSwaps.size()
+                          << "swap read(s)," << m_requesting << "request(s) and"
                           << m_withdrawing << "withdrawal(s) of requests are answered, or in"
                           << kUnloadDeadlineMs << "ms";
         QTimer::singleShot(kUnloadDeadlineMs, Qt::PreciseTimer, this, [this] { unloadDeadlineReached(); });
@@ -404,7 +410,7 @@ LogosShutdown UniswapUiBackend::aboutToUnload()
 // unloadFinished() runs once: after the last reply, or at the deadline.
 void UniswapUiBackend::finishUnload()
 {
-    if (!m_unloadWaits || m_requesting > 0 || m_withdrawing > 0 || m_submitsOut > 0 || m_closingCalls > 0)
+    if (!m_unloadWaits || m_requesting > 0 || m_withdrawing > 0 || m_submitsOut > 0 || !m_readingSwaps.isEmpty())
         return;
     m_unloadWaits = false;
     m_unloadDone = true;
@@ -415,11 +421,11 @@ void UniswapUiBackend::unloadDeadlineReached()
 {
     if (!m_unloadWaits)
         return;
-    // Every swap still being closed, and every submit still out, is unresolved: logged, never
-    // reported as cleaned up. A reply that comes after this starts nothing.
-    for (auto it = m_closingSwaps.cbegin(); it != m_closingSwaps.cend(); ++it)
-        swapUnresolved(it.key(), it->why, it->step + QStringLiteral(" by the unload's deadline"));
-    m_closingSwaps.clear();
+    // Every swap still being read, and every submit still out, is unresolved: logged with what is
+    // known of it. A reply that comes after this starts nothing.
+    for (auto it = m_readingSwaps.cbegin(); it != m_readingSwaps.cend(); ++it)
+        swapUnresolved(it.key(), it.value(), QStringLiteral("its status read got no reply by the unload's deadline"));
+    m_readingSwaps.clear();
     if (m_submitsOut > 0)
         qWarning().noquote() << "uniswap_ui:" << m_submitsOut
                              << "submit(s) unresolved at close: no answer by the unload's deadline, so whether"
@@ -908,7 +914,7 @@ void UniswapUiBackend::submitSwap(QString requestJson)
             if (!current) {
                 // Given up on, and a newer submit has taken over since.
                 if (sent.ok() && replyOk(sent.value))
-                    withdrawLateSwap(parseObject(sent.value).value(QStringLiteral("requestId")).toString());
+                    leaveLateSwap(parseObject(sent.value).value(QStringLiteral("requestId")).toString());
                 return;
             }
             m_submitting = false;
@@ -937,12 +943,14 @@ void UniswapUiBackend::submitSwap(QString requestJson)
         Timeout(kSwapCallBudgetMs));
 }
 
-void UniswapUiBackend::withdrawLateSwap(const QString &requestId)
+void UniswapUiBackend::leaveLateSwap(const QString &requestId)
 {
     if (requestId.isEmpty())
         return;
-    qInfo().noquote() << "uniswap_ui: swap" << requestId << "was made after its submit was given up on; closing it";
-    closeSwap(requestId, QStringLiteral("made after its submit was given up on"));
+    // Not withdrawn: no read says whether a person approved it (logos-evm-tx-sender-module#17).
+    // The Signer still shows it, and Activity once it is sent.
+    swapUnresolved(requestId, QStringLiteral("made after its submit was given up on"),
+                   QStringLiteral("nothing here follows it, and it isn't withdrawn"));
 }
 
 void UniswapUiBackend::submitAnsweredAtUnload(bool callOk, const QString &reply, const QString &callError)
@@ -958,7 +966,7 @@ void UniswapUiBackend::submitAnsweredAtUnload(bool callOk, const QString &reply,
                           << (reply.isEmpty() ? QStringLiteral("no answer") : replyError(reply));
         return;
     }
-    closeSwap(made, QStringLiteral("made by a submit answered as the app closed"));
+    readSwapAtClose(made, QStringLiteral("made by a submit answered as the app closed"));
 }
 
 void UniswapUiBackend::swapUnresolved(const QString &requestId, const QString &why, const QString &reason) const
@@ -968,80 +976,39 @@ void UniswapUiBackend::swapUnresolved(const QString &requestId, const QString &w
                          << "- nothing here follows it; the Signer and the swaps list show how it ends";
 }
 
-void UniswapUiBackend::closeSwap(const QString &requestId, const QString &why)
+void UniswapUiBackend::readSwapAtClose(const QString &requestId, const QString &why)
 {
-    if (requestId.isEmpty() || m_closingSwaps.contains(requestId))
+    if (requestId.isEmpty() || m_readingSwaps.contains(requestId))
         return;
     if (m_unloadDone || timeLeftMs(kCallBudgetMs) <= 0 || !isContextReady()) {
         swapUnresolved(requestId, why, QStringLiteral("the app had closed before its status could be read"));
         return;
     }
-    m_closingSwaps.insert(requestId, {why, QStringLiteral("its status read got no reply")});
-    ++m_closingCalls;
-    // Its status first: if a person approved it, this read broadcasts it, which honours the
-    // approval. Asynchronous, so it never blocks the unload, which waits for it.
+    m_readingSwaps.insert(requestId, why);
+    // One read, which broadcasts a swap a person has approved and says where it got to. Nothing
+    // is withdrawn, whatever it says: `awaitingApproval` is also a device signing after the
+    // person's yes (logos-evm-tx-sender-module#17). Asynchronous; the unload waits for it.
     modules().uniswap_backend.swap_statusAsyncResult(requestId,
         [this, requestId](logos::AsyncResult<QString> res) {
-            --m_closingCalls;
-            closeSwapRead(requestId, res.ok() ? res.value : QString());
+            swapReadAtClose(requestId, res.ok() ? res.value : QString());
             finishUnload();
         },
         Timeout(timeLeftMs(kCallBudgetMs)));
 }
 
-void UniswapUiBackend::closeSwapRead(const QString &requestId, const QString &reply)
+void UniswapUiBackend::swapReadAtClose(const QString &requestId, const QString &reply)
 {
-    const auto it = m_closingSwaps.find(requestId);
-    if (it == m_closingSwaps.end())
+    const auto it = m_readingSwaps.find(requestId);
+    if (it == m_readingSwaps.end())
         return;  // logged at the unload's deadline
-    const QString why = it->why;
-    const CloseStep step = closeStep(reply);
-    if (step.kind == CloseStep::Ended) {
-        m_closingSwaps.erase(it);
+    const QString why = it.value();
+    m_readingSwaps.erase(it);
+    QString detail;
+    if (endedAtClose(reply, &detail))
         qInfo().noquote() << "uniswap_ui: swap" << requestId << QStringLiteral("(%1)").arg(why)
-                          << "had already ended:" << step.detail;
-        return;
-    }
-    if (step.kind == CloseStep::Unresolved) {
-        m_closingSwaps.erase(it);
-        swapUnresolved(requestId, why, step.detail);
-        return;
-    }
-    // Still awaiting approval, as read just now: withdrawn. The sender's cancel doesn't ask the
-    // signer manager, so an approval landing between that read and this cancel is still undone
-    // (logos-evm-tx-sender-module#17).
-    if (m_unloadDone || timeLeftMs(kCallBudgetMs) <= 0) {
-        m_closingSwaps.erase(it);
-        swapUnresolved(requestId, why, QStringLiteral("awaiting approval, with no time left to withdraw it"));
-        return;
-    }
-    it->step = QStringLiteral("its withdrawal got no reply");
-    ++m_closingCalls;
-    modules().uniswap_backend.cancel_swapAsyncResult(requestId,
-        [this, requestId](logos::AsyncResult<QString> res) {
-            --m_closingCalls;
-            closeSwapWithdrawn(requestId, res.ok() ? res.value : QString());
-            finishUnload();
-        },
-        Timeout(timeLeftMs(kCallBudgetMs)));
-}
-
-void UniswapUiBackend::closeSwapWithdrawn(const QString &requestId, const QString &reply)
-{
-    const auto it = m_closingSwaps.find(requestId);
-    if (it == m_closingSwaps.end())
-        return;  // logged at the unload's deadline
-    const QString why = it->why;
-    m_closingSwaps.erase(it);
-    const QJsonObject r = parseObject(reply);
-    if (replyOk(reply) && r.value(QStringLiteral("final")).toBool()
-        && r.value(QStringLiteral("status")).toString() == QLatin1String("cancelled")) {
-        qInfo().noquote() << "uniswap_ui: swap" << requestId << QStringLiteral("(%1)").arg(why) << "is withdrawn";
-        return;
-    }
-    // Refused, most likely because its broadcast is claimed: a person approved it meanwhile.
-    swapUnresolved(requestId, why, reply.isEmpty() ? QStringLiteral("its withdrawal got no reply")
-                                                   : QStringLiteral("its withdrawal was refused: %1").arg(replyError(reply)));
+                          << "had already ended:" << detail;
+    else
+        swapUnresolved(requestId, why, detail);
 }
 
 void UniswapUiBackend::pollSwap()
